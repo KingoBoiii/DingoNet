@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.4.0
+
+- Phase 1 extension points: `TransportDecorator`, `Transport::Capabilities()`, `Transport::SetSessionStartTest`, the transport contract (`docs/transports.md`) and a shipped conformance kit, `<DingoNet/Testing/TransportConformance.h>`, run against every built-in transport. `SteamTransport` is `final`; a game wraps a transport instead of inheriting one.
+- Phase 2 replication (#6): `Replicator` (`Replication.h`) over a `Session` and its router: host-assigned `NetId`s, owner-authoritative ownership (`OwnerGen`, `MinHold`, `AllowTransfer`), a track relay restamped into host time and coalesced per recipient, reclaim on leave, clearing on epochs. It takes eight message ids from `ReplicationParams::FirstMessageId` and folds `k_ReplicationProtocol` into the `ContentHash` (`WithReplication`). Details: `docs/replication.md`.
+- Phase 3 poses (#7): `Pose<Bones>` (`Pose.h`, `Math.h`) with `Coord24`/`Quat32`/`Quat24` encodings (49 bytes for 12 bones), slerp `Interpolate`, hip-only `Extrapolate`. Details: `docs/pose.md`.
+- Phase 4 late join (#8): a joiner gets the world as a chunked `WorldState` (Begin/Chunk/End/Done) from a per-joiner outbox, with `SyncState` and `Synced`/`SyncFailed` events on both sides.
+- The Opus review (`.claude/reviews/2026-12-08-v0.4-review.md`, F1–F5) and the review of its fixes (R1–R3) are fixed. Behaviour changes for a game that sets `AllowTransfer`: it is now asked for host-owned objects too (unset, a client can still take any host-owned object at once). New: `ReplicationParams::RelayBytesPerSource` (8 KB of relayed tracks per client per host `Update`, excess dropped and counted by `RelayOverflowed()`), `Session::TransportLimits()`, chunk/spawn/settings sizes clamped to the transport's `MaxReliableBytes`, and a host-side sync timeout (`SyncFailed` on the host; a late `Done` still completes the sync).
+- Known limits: the late-join budget doesn't see the transport's send queue (a slow link can grow TCP's or UDP's queue toward its 4 MB cap, which drops the peer); the `Replicator` must be registered before the session starts; the host must call `Replicator::Update` on its send tick for relays to coalesce, and `RelayBytesPerSource` is per `Update`.
+- The session wire is unchanged (`k_SessionProtocol` stays 2); replication is protocol 3. 290 tests on Windows and Linux in Debug, Release and Distribution; `NetCheck` gained `--rep-host=`/`--rep-client=` (replication over UDP), checked Windows↔Linux.
+- Released `v0.4.0`, build 92, 2026-12-08.
+
 ## v0.3.1
 
 - Fixes issue #3: a player who left a Steam game could not rejoin the same lobby ("could not reach host"; on the host, "no Hello within 5 s"). Both sides leave the Steam session open after a `Bye`, so the rejoin's `Hello` came over that open session before the host's copy of the lobby listed the player again. `allowed` said no, so the host's `SteamTransport` dropped the `Hello`. The player's next ping then got through, which seated it as a connection that would never say `Hello`.

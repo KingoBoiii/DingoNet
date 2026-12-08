@@ -226,6 +226,8 @@ namespace Dingo::Net
 		MessageRouter* GetRouter() const { return m_Router; }
 
 		bool Active() const { return m_Transport != nullptr; }
+		// The transport's limits; the defaults while no transport is active.
+		TransportCapabilities TransportLimits() const { return m_Transport ? m_Transport->Capabilities() : TransportCapabilities{}; }
 		bool IsHost() const { return m_IsHost; }
 		// Host: always while active. Client: welcomed and seated.
 		bool Connected() const { return m_LocalSlot >= 0; }
