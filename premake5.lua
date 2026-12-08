@@ -127,6 +127,8 @@ if _OPTIONS["steam-sdk"] then
 			"steam/SteamEndReason.h",
 			"steam/SteamSocketsTransport.h",
 			"steam/SteamSocketsTransport.cpp",
+			"steam/OnlineTransport.h",
+			"steam/OnlineTransport.cpp",
 			"tests/steam/**.cpp",
 			"tests/steam/**.h",
 			"tests/*.h",

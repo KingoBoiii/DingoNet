@@ -25,8 +25,8 @@ src/                     Implementations
                          (ENet): the only place for winsock2.h, sys/socket.h, unistd.h, enet.h;
                          premake builds one socket file per system
 tests/                   DingoNet-Tests: own runner (TestFramework.h), one file per area
-  steam/                 DingoNet-SteamTests (only with --steam-sdk): SteamTransport on a fake Steam
-steam/                   SteamTransport source drop, shipped in the package
+  steam/                 DingoNet-SteamTests (only with --steam-sdk): the Steam transports on a fake Steam
+steam/                   Steam source drop (SteamTransport, SteamSocketsTransport, OnlineTransport), shipped in the package
 docs/                    API details per area: messages, transports, discovery, session, replication, mirror, pose, steam, tests
 scripts/windows/         Generate.bat, Build.bat, Test.bat, Package.bat
 scripts/linux/           Generate.sh, Build.sh, Test.sh, Package.sh
@@ -71,7 +71,7 @@ Do not write code comments unless absolutely necessary. A comment must earn its 
 - **Reason codes, not strings**: disconnect and reject reasons are enums; the game owns the text players read.
 - **Bytes** (`Bytes.h`): `ByteWriter`/`ByteReader`, little-endian, wire-identical to Headstone's (a golden-bytes test pins it; never change an encoding without a protocol bump). Quantizers: `Coord` (centimetres in an `int16`, ±327 m), `Angle16`/`Angle8` (wrapped to [0, 360)), `Unit8` (0–1); NaN encodes as 0. A reader fails for good on the first short read and returns zeros from then on: check `Ok()` once after decoding. It holds a span, so the bytes must outlive it.
 - **Messages and unreliable size cap** (`Messages.h`): typed game messages, a router and per-id stats; unreliable packets are capped at 1100 bytes. Details: `docs/messages.md`, read it before changing messages.
-- **Transports** (`Transport.h`): TCP, UDP (bundled ENet), loopback and the conditioner behind one `Transport` interface; `Delivery::UnreliableSequenced`. Details: `docs/transports.md`, read it before changing a transport.
+- **Transports** (`Transport.h`): TCP, UDP (bundled ENet), loopback, the conditioner and the Steam source drop (`SteamTransport`, `SteamSocketsTransport`, `HostOnline`/`JoinOnline`) behind one `Transport` interface; `Delivery::UnreliableSequenced`. Details: `docs/transports.md`, read it before changing a transport.
 - **LAN discovery** (`LanDiscovery.h`): `LanHost` answers and `LanBrowser` lists hosts over raw UDP, query/response, no broadcast beacon. Details: `docs/discovery.md`, read it before changing discovery.
 - **Session** (`Session.h`): handshake, seats, events, pings, timeouts and epochs over a `Transport`. Details: `docs/session.md`, read it before changing the session or its wire.
 - **Replication** (`Replication.h`): `Replicator` gives host-assigned `NetId`s, owner-authoritative ownership (`OwnerGen`), track relay restamped into host time, reclaim on leave and clearing on epochs, over a `Session` and its router (eight game-range ids from `FirstMessageId`; `WithReplication` folds the protocol into the `ContentHash`). Details: `docs/replication.md`, read it before changing replication.

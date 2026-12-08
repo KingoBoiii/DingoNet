@@ -39,7 +39,7 @@ The `Transport` interface (`Transport.h`), `TcpTransport`, `UdpTransport`, `Loop
 ## Delivery::UnreliableSequenced
 
 - `IsUnreliable(d)` is true for it and `Unreliable`: never delivered after a newer packet from the same peer.
-- Only `UdpTransport` enforces it; TCP, loopback and Steam treat it as `Unreliable`. The 1100-byte cap applies to both.
+- `UdpTransport` and `SteamSocketsTransport` enforce it; TCP, loopback and `SteamTransport` (Steam messages) treat it as `Unreliable`. The 1100-byte cap applies to both.
 - Source compatibility: it is a new `Delivery` value, so a game's exhaustive `switch` over `Delivery` needs a case or a `default`.
 
 ## UdpTransport
@@ -59,7 +59,7 @@ The `Transport` interface (`Transport.h`), `TcpTransport`, `UdpTransport`, `Loop
 ## Capabilities
 
 - `Capabilities()` returns `TransportCapabilities`: `MaxReliableBytes`, `MaxUnreliableBytes`, `UnreliableMayDrop`, `SequencedIsOrdered`. The default is 64 KB, `MAX_UNRELIABLE_BYTES`, true, true.
-- TCP: the frame limit for reliable, `min(frame limit, MAX_UNRELIABLE_BYTES)` for unreliable, `UnreliableMayDrop` false. UDP: `UdpParams::MaxReliableBytes`, `MAX_UNRELIABLE_BYTES`. Loopback: unlimited reliable, `MAX_UNRELIABLE_BYTES`, never drops. Steam: 512 KB (`k_cbMaxSteamNetworkingSocketsMessageSizeSend`), `MAX_UNRELIABLE_BYTES`, `SequencedIsOrdered` false.
+- TCP: the frame limit for reliable, `min(frame limit, MAX_UNRELIABLE_BYTES)` for unreliable, `UnreliableMayDrop` false. UDP: `UdpParams::MaxReliableBytes`, `MAX_UNRELIABLE_BYTES`. Loopback: unlimited reliable, `MAX_UNRELIABLE_BYTES`, never drops. Steam: 512 KB (`k_cbMaxSteamNetworkingSocketsMessageSizeSend`), `MAX_UNRELIABLE_BYTES`, `SequencedIsOrdered` false. Steam sockets: the same sizes, `SequencedIsOrdered` true.
 - `Session::Start` logs one warning with `Describe()` when `MaxUnreliableBytes` is under `MAX_UNRELIABLE_BYTES`.
 
 ## TransportDecorator
@@ -75,7 +75,7 @@ Extend by composition: write a `Transport`, or a `TransportDecorator` around a b
 
 - **PeerId**: a fresh id per connection, never reused while the connection is live (a SteamID may come back after its `Disconnected`).
 - **Events**: `Connected` comes before that peer's packets. Nothing follows `Disconnected`, nor our own `Disconnect(peer)`, which raises no event. A packet sent before `Disconnect` still arrives.
-- **Delivery**: `Reliable` is lossless and ordered per peer. `Unreliable` may be lost or reordered. `UnreliableSequenced` is never delivered after a newer one from the same peer; where ordering comes free (TCP, loopback) it may go out as `Unreliable`. A transport that cannot order it reports `SequencedIsOrdered = false` (Steam does).
+- **Delivery**: `Reliable` is lossless and ordered per peer. `Unreliable` may be lost or reordered. `UnreliableSequenced` is never delivered after a newer one from the same peer; where ordering comes free (TCP, loopback) it may go out as `Unreliable`. A transport that cannot order it reports `SequencedIsOrdered = false` (`SteamTransport` does).
 - **Sizes**: refuse and log a packet over its caps instead of truncating, and report them in `Capabilities()`. Unreliable packets never exceed `MAX_UNRELIABLE_BYTES`.
 - **Poll** never blocks and starts no thread. **Close** is final: afterwards `Send`, `Poll` and `Disconnect` do nothing.
 - **Bytes**: count what `Send` put on the wire into `BytesOut` and what `Poll` delivered into `BytesIn`. A `TransportDecorator` counts what was handed to its `Send` even if the inner transport refuses it; `Conditioner` instead mirrors the inner counters, so its `BytesOut` lags by what it still holds.

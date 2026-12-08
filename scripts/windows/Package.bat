@@ -73,6 +73,8 @@ copy /y "%LIBDIR%\DingoNet.lib" "%STAGE%\lib\%CFG%\" >nul || exit /b 1
 if exist "%LIBDIR%\DingoNet.pdb" copy /y "%LIBDIR%\DingoNet.pdb" "%STAGE%\lib\%CFG%\" >nul
 copy /y LICENSE.txt "%STAGE%\" >nul || exit /b 1
 copy /y vendor\enet\LICENSE "%STAGE%\THIRD_PARTY.txt" >nul || exit /b 1
+>> "%STAGE%\THIRD_PARTY.txt" echo.
+>> "%STAGE%\THIRD_PARTY.txt" echo Steam: steam/ is source only. DingoNet bundles no Steamworks file; the game builds it against its own Steamworks SDK.
 > "%STAGE%\VERSION.txt" echo %VER%
 "%SystemRoot%\System32\tar.exe" -a -c -f "%ZIP%" -C "%STAGE%" include lib steam LICENSE.txt THIRD_PARTY.txt VERSION.txt || exit /b 1
 rmdir /s /q "%STAGE%"

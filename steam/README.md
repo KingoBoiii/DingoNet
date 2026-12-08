@@ -25,3 +25,25 @@ and CI never touch this folder; generating with `--steam-sdk=<SDK root>` adds
   doesn't yet say yes to for up to 3 s, and asks
   again each `Poll`: a rejoin over a Steam session still open from the last game can arrive
   before the host's lobby lists the user again.
+
+# Steam sockets transport (source)
+
+`SteamSocketsTransport` implements `Transport` over `ISteamNetworkingSockets` (one connection per peer),
+and `OnlineTransport` picks it or `UdpTransport` at run time. Both ship as source, next to
+`SteamTransport`. The two Steam transports do not talk to each other: host and clients pick the same one.
+
+- Add `SteamSocketsTransport.cpp` (and `OnlineTransport.cpp`, which also needs `UdpTransport` from the
+  package) to the game's project with the SDK's `public/` on the include path.
+- After `SteamAPI_Init()`: `SteamSocketsTransport::Listen(SteamNetworkingSockets(), SteamNetworkingUtils(), allowed, params)`
+  on the host and `Connect(sockets, utils, hostSteamId, params)` on a client, both with the Steam
+  API accessors. `params.VirtualPort` must match on both ends.
+- `HostOnline(sockets, utils, allowed, udpPort, steamParams, udpParams, udpAddress)` and
+  `JoinOnline(sockets, utils, hostSteamId, OnlineAddress{ address, port }, ...)` return a
+  `SteamSocketsTransport` while Steam is up and a `UdpTransport` otherwise. The join address is optional,
+  but without Steam and without an address `JoinOnline` returns null.
+- Pump `SteamAPI_RunCallbacks()` and the transport's `Poll` once a frame, from one thread. Destroy
+  the transport before `SteamAPI_Shutdown()`, or pass `IsAlive`.
+- The source is built against the interface versions `SteamNetworkingSockets012` and
+  `SteamNetworkingUtils004` and fails to compile against any other (a `static_assert`).
+- DingoNet redistributes no Steamworks file. The game takes the SDK from Valve under the Steamworks
+  SDK Access Agreement.

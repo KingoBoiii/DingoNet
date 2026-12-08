@@ -50,7 +50,7 @@ namespace Dingo::Net
 		void Send(PeerId to, std::span<const uint8_t> data, Delivery delivery) override;
 		void Poll(std::vector<Packet>& packets, std::vector<PeerEvent>& events) override;
 		void Disconnect(PeerId peer) override;
-		// A host's Close ends its connections ungracefully (Steam's CloseListenSocket): the unflushed reliable tail may be lost. For a graceful shutdown Disconnect the peers and keep polling a few frames first.
+		// A host's Close ends its connections ungracefully (Steam's CloseListenSocket): the unflushed reliable tail may be lost. For a graceful shutdown Disconnect the peers and keep SteamAPI_RunCallbacks running for about a second first.
 		void Close() override;
 		std::string Describe() const override;
 		TransportCapabilities Capabilities() const override;

@@ -27,3 +27,23 @@ The Steam transport source drop (`steam/`) and the other third-party links.
   - A host with no `allowed` holds nothing: nothing could ever say yes.
 - A v0.3.0 host still drops that `Hello`, whichever version the client runs.
 - Failed sends are logged.
+
+## SteamSocketsTransport
+
+- `SteamSocketsTransport::Listen(sockets, utils, allowed, SteamSocketsParams)` and `Connect(sockets, utils, hostSteamId, params)` (`steam/SteamSocketsTransport.h`), over `ISteamNetworkingSockets` P2P with `params.VirtualPort`. Both return null for a null interface, a host id of 0 or `IsAlive` saying no. It is `final` and does not talk to `SteamTransport`.
+- Peers are counters from 1 (`SteamIdOf(peer)` maps back, 0 once gone). `Connected` is raised when the connection is up; messages that beat their `Connected` callback are held so they come after it. A peer's last packets come before its `Disconnected`.
+- Lanes: 0 reliable, 1 unreliable (`NoNagle`), 2 sequenced. Lane 2 carries a 2-byte wrapping sequence in front of the payload and the receiver drops anything not newer (`UnreliableSequenced` is enforced here, `SequencedIsOrdered` true). Lane 2 therefore sends up to `MAX_UNRELIABLE_BYTES + 2` bytes (1102), under the 1200 bytes Steam's UDP side recommends; the SDK has no compile-time data MTU, so the real value is known only at run time. A short lane 2 message is dropped and warned once.
+- Admission: the host asks `allowed(steamId)` when a connection arrives and again each `Poll`. A user it refuses is held for `AdmitWait` (3 s), since the lobby may list a rejoiner late, then closed; the client sees `Disconnected` with `ConnectFailed` and the detail "not in the lobby". At most `MaxPendingConnects` (64) wait; the overflow is refused at once with a warning, and an allowed user is still admitted when the cap is full.
+- `params.Clock` (null reads `steady_clock`) drives `AdmitWait`, so a test needs no real wait. `MaxReadBytesPerPoll` (256 KB) caps a `Poll`; a `Disconnected` stays back until the rest is read. `Log` gets warnings and errors; there is no other output.
+- Oversize sends (reliable above `k_cbMaxSteamNetworkingSocketsMessageSizeSend`, unreliable above `MAX_UNRELIABLE_BYTES`) are logged as errors and dropped.
+- `Disconnect(peer)` closes with linger so queued reliable data arrives, and raises no local event. A broken connection maps Steam's end reason to a `DisconnectReason` (a timeout is `TimedOut`).
+- `Close` on a client lingers the same way. On a host it calls `CloseListenSocket`, which closes the accepted connections ungracefully, so the unflushed reliable tail may be lost. To shut down gracefully, `Disconnect` every peer, keep the game running `SteamAPI_RunCallbacks()` for a few frames (about a second) so Steam flushes, then `Close`. `SteamAPI_Shutdown()` right after `Close` can cut the linger short. After `Close` the transport is inert.
+- `Capabilities()`: reliable up to `k_cbMaxSteamNetworkingSocketsMessageSizeSend` (512 KB), unreliable `MAX_UNRELIABLE_BYTES`, `UnreliableMayDrop` true, `SequencedIsOrdered` true.
+- Tests (`tests/steam/`): `FakeSteamSockets` models the SDK in process (status callbacks only on `RunCallbacks`, per-lane drop and reorder, a clock); the suites are listed in `docs/tests.md`.
+
+## OnlineTransport
+
+- `HostOnline(sockets, utils, allowed, udpPort, steam, udp, udpAddress)` returns a `SteamSocketsTransport` when both interfaces are non-null and `IsAlive` (if set) says yes, otherwise a `UdpTransport` on `udpAddress`:`udpPort` (`0.0.0.0` by default; port 0 picks one, and `dynamic_cast<UdpTransport*>` gives `GetPort()`).
+- `JoinOnline(sockets, utils, hostSteamId, std::optional<OnlineAddress>, steam, udp)` returns the Steam transport, else a `UdpTransport` to the address, else null with an error through `steam.Log`: a SteamID alone cannot fall back.
+- A Steam transport that returns null while Steam is up (a bad id, no listen socket) falls back the same way, with a warning through `steam.Log`.
+- `allowed` applies only to the Steam path: a UDP fallback host admits anyone, and the session handshake is the only gate.
