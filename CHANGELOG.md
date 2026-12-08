@@ -5,7 +5,7 @@
 - Fixes issue #3: a player who left a Steam game could not rejoin the same lobby ("could not reach host"; on the host, "no Hello within 5 s"). Both sides leave the Steam session open after a `Bye`, so the rejoin's `Hello` came over that open session before the host's copy of the lobby listed the player again. `allowed` said no, so the host's `SteamTransport` dropped the `Hello`. The player's next ping then got through, which seated it as a connection that would never say `Hello`.
 - A host's `SteamTransport` now holds a not-yet-listed user's messages from its `Hello` on (32 messages and 64 KB per user, 16 users) and its session request (64 users, a cap of their own) for up to 3 s, asks `allowed` again on each `Poll`, and passes them on in order once it says yes. Details: `docs/steam.md`.
 - A source fix in `steam/` only: the library, the API and the session wire are unchanged (`k_SessionProtocol` stays 2). The fix works when the host runs it, whichever version the client runs.
-- Released `v0.3.1`, build and date to fill in at the release.
+- Released `v0.3.1`, build 74, 2026-12-08.
 
 ## v0.3.0
 
