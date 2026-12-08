@@ -34,7 +34,7 @@ namespace Dingo::Net
 		// A client owner keeps an object at least this long before another peer may take it.
 		double MinHold = 0.2;
 		// Host: may `slot` take `id` from `currentOwner`? When set it replaces the MinHold rule; null: yes once MinHold has passed.
-		// An object the host owns is always granted.
+		// A host-owned object (currentOwner = HOST_SLOT) is asked too; with no AllowTransfer it is always granted.
 		std::function<bool(int slot, NetId id, int currentOwner)> AllowTransfer;
 		// Host: a joiner's snapshot is cut into chunks of at most this many entry bytes (an entry larger than that gets a chunk of its own).
 		size_t ChunkBytes = 16 * 1024;
@@ -42,10 +42,15 @@ namespace Dingo::Net
 		// Keeps a large world under TCP's 64 KB frame and 4 MB send-queue caps, which drop the peer.
 		size_t WorldStateBytesPerUpdate = 64 * 1024;
 		// Client: a sync that sees no WorldState message for this long fails with SyncFailure::Timeout.
+		// Host: a slot that is Syncing with nothing sent and no Done for this long (counted in time the host spends calling Update,
+		// so a long gap between Updates does not count) raises SyncFailed (Owner = the slot) once. The slot stays Syncing and keeps its queue.
 		double SyncTimeout = 15.0;
 		// Host: the game's settings for the joiner (seed, tick, ...), and an object's current track value (nothing written: no track).
 		std::function<void(ByteWriter&)> WriteWorldSettings;
 		std::function<void(NetId, ByteWriter&)> WriteCurrentTrack;
+		// Host: at most this many TrackBatch wire bytes (group and entry headers included) are relayed per client slot per Update;
+		// a group that would pass it is dropped whole. 0: unlimited. 8 KB is about 100 poses of 12 bones a frame, far over a co-op avatar.
+		size_t RelayBytesPerSource = 8 * 1024;
 	};
 
 	enum class SyncState : uint8_t
@@ -94,7 +99,8 @@ namespace Dingo::Net
 				// Client: the world is complete (Owner = the local slot, Initial = the game's settings bytes), then one Spawned per
 				// object and a TrackEntry per object that had a current track. Host: a joiner finished loading (Owner = its slot).
 				Synced,
-				// Client: the sync failed (Failure); the state is Idle and the game decides whether to Stop.
+				// The sync failed (Failure); the state is Idle and the game decides whether to Stop. Host: raised for a joiner that
+				// never finished (Owner = its slot, Failure = Timeout); the slot stays Syncing, so a late Done still completes it: kick the slot if you will not wait.
 				SyncFailed
 			};
 
@@ -161,6 +167,8 @@ namespace Dingo::Net
 		uint64_t TracksOverflowed() const { return m_TracksOverflowed; }
 		// SendTracks groups dropped, oldest first, because more than 64 were queued without an Update (logged once).
 		uint64_t OutgoingOverflowed() const { return m_OutgoingOverflowed; }
+		// Host: client TrackBatch groups not relayed because their slot passed RelayBytesPerSource in one Update.
+		uint64_t RelayOverflowed() const { return m_RelayOverflowed; }
 		// Client: track entries received before Ready and dropped.
 		uint64_t DroppedSyncing() const { return m_DroppedSyncing; }
 
@@ -319,6 +327,11 @@ namespace Dingo::Net
 		std::array<size_t, MAX_SESSION_SLOTS> m_OutboxBytes{};
 		std::array<bool, MAX_SESSION_SLOTS> m_EndPending{};
 		std::array<bool, MAX_SESSION_SLOTS> m_WarnedSend{};
+		std::array<double, MAX_SESSION_SLOTS> m_SlotProgress{};
+		double m_LastUpdate = 0.0;
+		std::array<bool, MAX_SESSION_SLOTS> m_SyncTimedOut{};
+		std::array<size_t, MAX_SESSION_SLOTS> m_RelayBytes{};
+		std::array<bool, MAX_SESSION_SLOTS> m_WarnedRelay{};
 
 		std::vector<Event> m_Events;
 		std::vector<TrackEntry> m_Tracks;
@@ -334,6 +347,7 @@ namespace Dingo::Net
 		uint64_t m_TracksOverflowed = 0;
 		uint64_t m_OutgoingOverflowed = 0;
 		uint64_t m_DroppedSyncing = 0;
+		uint64_t m_RelayOverflowed = 0;
 		bool m_LoggedOutgoingOverflow = false;
 		bool m_HasHostMs = false;
 		int64_t m_HostMs = 0;

@@ -32,7 +32,21 @@ namespace Dingo::Net
 			{
 				return 0;
 			}
-			return static_cast<uint32_t>((std::clamp)(seconds * 1000.0, 0.0, 4294967295.0));
+			return static_cast<uint32_t>(static_cast<uint64_t>((std::clamp)(seconds * 1000.0, 0.0, 1e15)));
+		}
+
+		constexpr size_t k_ReliableOverheadBytes = 6;
+		constexpr size_t k_SnapshotEntryOverheadBytes = 264;
+
+		size_t ReliableBudget(const Session& session)
+		{
+			const size_t cap = session.TransportLimits().MaxReliableBytes;
+			return cap > k_ReliableOverheadBytes ? cap - k_ReliableOverheadBytes : 1;
+		}
+
+		size_t SaturatingSub(size_t value, size_t amount)
+		{
+			return value > amount ? value - amount : 0;
 		}
 
 		void Fnv(uint32_t& hash, uint32_t value, int bytes)
@@ -254,6 +268,16 @@ namespace Dingo::Net
 		{
 			StartSync(slot);
 		}
+		for (int slot = 1; slot < m_Session.MaxSlots(); slot++)
+		{
+			const size_t i = static_cast<size_t>(slot);
+			if (m_SlotSync[i] == SyncState::Syncing && !m_SyncTimedOut[i] && m_LastUpdate - m_SlotProgress[i] > m_Params.SyncTimeout)
+			{
+				Internal::LogWarn("replication: slot {} did not finish its world sync in {} s", slot, m_Params.SyncTimeout);
+				m_SyncTimedOut[i] = true;
+				PushSyncEvent(Event::Kind::SyncFailed, slot, SyncFailure::Timeout);
+			}
+		}
 	}
 
 	void Replicator::ClearAll()
@@ -289,6 +313,8 @@ namespace Dingo::Net
 		m_SlotSync[i] = SyncState::Idle;
 		m_EndPending[i] = false;
 		m_WarnedSend[i] = false;
+		m_WarnedRelay[i] = false;
+		m_SyncTimedOut[i] = false;
 	}
 
 	void Replicator::BeginClientSync()
@@ -325,8 +351,11 @@ namespace Dingo::Net
 		m_SlotSync[i] = SyncState::Syncing;
 		m_EndPending[i] = true;
 		m_WarnedSend[i] = false;
+		m_SlotProgress[i] = m_Session.Now();
+		m_SyncTimedOut[i] = false;
 
-		const size_t chunkLimit = (std::clamp<size_t>)(m_Params.ChunkBytes, 1, k_MaxFrameEntryBytes);
+		const size_t budget = ReliableBudget(m_Session);
+		const size_t chunkLimit = (std::clamp<size_t>)(m_Params.ChunkBytes, 1, (std::min)(k_MaxFrameEntryBytes, budget));
 		std::vector<std::vector<uint8_t>> chunks;
 		ByteWriter current;
 		uint32_t total = 0;
@@ -391,9 +420,10 @@ namespace Dingo::Net
 		{
 			ByteWriter settings;
 			m_Params.WriteWorldSettings(settings);
-			if (settings.Size() > k_MaxFrameEntryBytes)
+			const size_t settingsLimit = (std::min)(k_MaxFrameEntryBytes, SaturatingSub(budget, 16));
+			if (settings.Size() > settingsLimit)
 			{
-				Internal::LogError("replication: the world settings are {} bytes, over the {} a message holds; sent empty", settings.Size(), k_MaxFrameEntryBytes);
+				Internal::LogError("replication: the world settings are {} bytes, over the {} a message holds; sent empty", settings.Size(), settingsLimit);
 			}
 			else
 			{
@@ -451,6 +481,10 @@ namespace Dingo::Net
 			sent += size;
 			m_OutboxBytes[i] -= size;
 			box.pop_front();
+		}
+		if (sent > 0)
+		{
+			m_SlotProgress[i] = m_Session.Now();
 		}
 	}
 
@@ -568,9 +602,10 @@ namespace Dingo::Net
 			Internal::LogError("replication: Spawn for owner {}, which holds no seat", owner);
 			return NO_NET_ID;
 		}
-		if (initial.size() > k_MaxInitialBytes)
+		const size_t initialLimit = (std::min)(k_MaxInitialBytes, SaturatingSub(ReliableBudget(m_Session), k_SnapshotEntryOverheadBytes));
+		if (initial.size() > initialLimit)
 		{
-			Internal::LogError("replication: Spawn with {} initial bytes, over the {} a snapshot entry holds", initial.size(), k_MaxInitialBytes);
+			Internal::LogError("replication: Spawn with {} initial bytes, over the {} a snapshot entry holds", initial.size(), initialLimit);
 			return NO_NET_ID;
 		}
 		const double now = m_Session.Now();
@@ -712,11 +747,7 @@ namespace Dingo::Net
 			}
 			return;
 		}
-		bool grant = object.Owner == HOST_SLOT;
-		if (!grant)
-		{
-			grant = m_Params.AllowTransfer ? m_Params.AllowTransfer(slot, id, object.Owner) : m_Session.Now() - object.LastChange >= m_Params.MinHold;
-		}
+		const bool grant = m_Params.AllowTransfer ? m_Params.AllowTransfer(slot, id, object.Owner) : object.Owner == HOST_SLOT || m_Session.Now() - object.LastChange >= m_Params.MinHold;
 		if (grant)
 		{
 			SetOwner(id, object, slot);
@@ -1058,6 +1089,27 @@ namespace Dingo::Net
 					continue;
 				}
 				const int64_t stamped = *restamped;
+				if (m_Params.RelayBytesPerSource > 0)
+				{
+					size_t bytes = k_GroupHeaderBytes;
+					for (const WireEntry& entry : parsed.Entries)
+					{
+						bytes += k_EntryOverheadBytes + entry.Data.size();
+					}
+					size_t& used = m_RelayBytes[static_cast<size_t>(slot)];
+					if (used + bytes > m_Params.RelayBytesPerSource)
+					{
+						m_RelayOverflowed++;
+						bool& warned = m_WarnedRelay[static_cast<size_t>(slot)];
+						if (!warned)
+						{
+							warned = true;
+							Internal::LogWarn("replication: slot {} sent more than {} track bytes in one Update; dropping the excess", slot, m_Params.RelayBytesPerSource);
+						}
+						continue;
+					}
+					used += bytes;
+				}
 				Group relay;
 				relay.Source = slot;
 				relay.TimeMs = stamped;
@@ -1263,9 +1315,19 @@ namespace Dingo::Net
 
 	void Replicator::Update()
 	{
+		const double now = m_Session.Now();
+		if (now - m_LastUpdate > m_Params.SyncTimeout)
+		{
+			for (double& progress : m_SlotProgress)
+			{
+				progress = now;
+			}
+		}
 		Poll();
+		m_LastUpdate = now;
 		std::vector<Group> own = std::exchange(m_Outgoing, {});
 		std::vector<Group> relay = std::exchange(m_Relay, {});
+		m_RelayBytes.fill(0);
 		if (!m_Session.Connected() || !HasRemotePeers())
 		{
 			return;

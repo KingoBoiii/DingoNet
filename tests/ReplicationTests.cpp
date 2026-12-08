@@ -53,6 +53,35 @@ namespace
 		std::vector<std::vector<uint8_t>> Packets;
 	};
 
+	class Capped final : public TransportDecorator
+	{
+	public:
+		Capped(std::unique_ptr<Transport> inner, size_t advertised, size_t dropAbove) : TransportDecorator(std::move(inner)), m_Advertised(advertised), m_DropAbove(dropAbove) {}
+
+		void Send(PeerId to, std::span<const uint8_t> data, Delivery delivery) override
+		{
+			if (delivery == Delivery::Reliable && data.size() > m_DropAbove)
+			{
+				Dropped++;
+				return;
+			}
+			TransportDecorator::Send(to, data, delivery);
+		}
+
+		TransportCapabilities Capabilities() const override
+		{
+			TransportCapabilities caps = m_Inner->Capabilities();
+			caps.MaxReliableBytes = m_Advertised;
+			return caps;
+		}
+
+		int Dropped = 0;
+
+	private:
+		size_t m_Advertised;
+		size_t m_DropAbove;
+	};
+
 	struct Node
 	{
 		Node(SessionParams params, const ReplicationParams& rp) : S(std::move(params)), Rep(S, rp)
@@ -137,8 +166,8 @@ namespace
 
 	struct Rig
 	{
-		explicit Rig(bool epochs = false, ReplicationParams rp = {}, double lag = 0.0, double jitter = 0.0, float loss = 0.0f)
-			: Epochs(epochs), Rp(std::move(rp)), Lag(lag), Jitter(jitter), Loss(loss)
+		explicit Rig(bool epochs = false, ReplicationParams rp = {}, double lag = 0.0, double jitter = 0.0, float loss = 0.0f, size_t reliableAdvertised = 0, size_t reliableDropAbove = 0)
+			: Epochs(epochs), Rp(std::move(rp)), Lag(lag), Jitter(jitter), Loss(loss), ReliableAdvertised(reliableAdvertised), ReliableDropAbove(reliableDropAbove)
 		{
 			Host = std::make_unique<Node>(Params(), Rp);
 			std::unique_ptr<LoopbackTransport> listen = LoopbackTransport::Listen();
@@ -167,6 +196,10 @@ namespace
 			cp.Loss = Loss;
 			cp.Seed = 100 + m_Seed++;
 			cp.Clock = [this] { return Time.Now; };
+			if (ReliableAdvertised > 0)
+			{
+				return std::make_unique<Conditioner>(std::make_unique<Capped>(std::move(inner), ReliableAdvertised, ReliableDropAbove), cp);
+			}
 			return std::make_unique<Conditioner>(std::move(inner), cp);
 		}
 
@@ -229,6 +262,8 @@ namespace
 		double Lag;
 		double Jitter;
 		float Loss;
+		size_t ReliableAdvertised;
+		size_t ReliableDropAbove;
 		std::unique_ptr<Node> Host;
 		LoopbackTransport* Link = nullptr;
 		std::vector<std::unique_ptr<Node>> Clients;
@@ -439,10 +474,8 @@ TEST(ReplicationAllowTransferVetoDenies)
 	};
 	Rig rig(false, rp);
 	JoinAll(rig, 2);
-	const NetId id = rig.Host->Rep.Spawn(1);
+	const NetId id = rig.Host->Rep.Spawn(1, 1);
 	rig.Run(100);
-	rig.Client(0).Rep.RequestOwnership(id);
-	rig.Run(50);
 	CHECK(rig.Host->Rep.OwnerOf(id) == 1);
 	CHECK(calls == 0);
 	rig.Run(1000);
@@ -452,6 +485,31 @@ TEST(ReplicationAllowTransferVetoDenies)
 	CHECK(rig.Host->Rep.OwnerOf(id) == 1);
 	CHECK(rig.Client(1).Count(EK::OwnershipDenied, id) == 1);
 	CHECK(rig.Client(1).Rep.OwnerOf(id) == 1);
+}
+
+TEST(ReplicationAllowTransferVetoKeepsHostOwnedObjectsWithTheHost)
+{
+	int calls = 0;
+	int lastSlot = -1;
+	int lastOwner = -1;
+	ReplicationParams rp;
+	rp.AllowTransfer = [&](int slot, NetId, int current)
+	{
+		calls++;
+		lastSlot = slot;
+		lastOwner = current;
+		return false;
+	};
+	Rig rig(false, rp);
+	JoinAll(rig, 1);
+	const NetId id = rig.Host->Rep.Spawn(1);
+	rig.Run(100);
+	rig.Client(0).Rep.RequestOwnership(id);
+	rig.Run(50);
+	CHECK(calls == 1 && lastSlot == 1 && lastOwner == HOST_SLOT);
+	CHECK(rig.Host->Rep.OwnerOf(id) == HOST_SLOT && rig.Host->Rep.Owns(id));
+	CHECK(rig.Client(0).Rep.OwnerOf(id) == HOST_SLOT);
+	CHECK(rig.Client(0).Count(EK::OwnershipDenied, id) == 1);
 }
 
 TEST(ReplicationAllowTransferCanOverrideMinHold)
@@ -1331,7 +1389,9 @@ TEST(ReplicationQueuedOutgoingGroupsAreCappedAtSixtyFour)
 
 TEST(ReplicationQueuedTracksAreCappedWhenNobodyTakesThem)
 {
-	Rig rig;
+	ReplicationParams rp;
+	rp.RelayBytesPerSource = 0;
+	Rig rig(false, rp);
 	JoinAll(rig, 1);
 	const NetId id = rig.Host->Rep.Spawn(1, 1);
 	rig.Run(100);
@@ -1378,4 +1438,135 @@ TEST(ReplicationDestructorUnregistersTheHandlers)
 	CHECK(!router.Registered(0xE0) && !router.Registered(0xE6));
 	Replicator again(session);
 	CHECK(again.Register(router));
+}
+
+TEST(ReplicationRelayDropsAClientFloodAndStillRelaysAnHonestSource)
+{
+	Rig rig;
+	JoinAll(rig, 2);
+	const NetId flooded = rig.Host->Rep.Spawn(1, 1);
+	const NetId honest = rig.Host->Rep.Spawn(2, 2);
+	rig.Run(100);
+	rig.Client(0).Clear();
+	rig.Client(1).Clear();
+	Node& attacker = rig.Client(0);
+	const uint32_t now = static_cast<uint32_t>(attacker.S.Now() * 1000.0);
+	const Bytes data(20, 7);
+	uint32_t stamp = now;
+	for (int packet = 0; packet < 20; packet++)
+	{
+		std::vector<TestGroup> groups;
+		for (int g = 0; g < 30; g++)
+		{
+			groups.push_back({ stamp++, { { flooded, 0, data } } });
+		}
+		attacker.S.Broadcast(TrackPacket(groups), Delivery::Unreliable);
+	}
+	rig.Client(1).S.Broadcast(Batch(now, { { honest, 0, data } }), Delivery::Unreliable);
+	rig.Run(50);
+	const size_t perGroup = 5 + 4 + data.size();
+	const size_t relayed = static_cast<size_t>(std::count_if(rig.Client(1).Tracks.begin(), rig.Client(1).Tracks.end(), [&](const TrackEntry& t) { return t.Id == flooded; }));
+	CHECK(relayed > 0 && relayed <= rig.Rp.RelayBytesPerSource / perGroup);
+	CHECK(rig.Host->Rep.RelayOverflowed() == 600 - relayed);
+	const size_t honestRelayed = static_cast<size_t>(std::count_if(attacker.Tracks.begin(), attacker.Tracks.end(), [&](const TrackEntry& t) { return t.Id == honest; }));
+	CHECK(honestRelayed == 1);
+	CHECK(rig.Host->Rep.RelayOverflowed() > 0);
+}
+
+TEST(ReplicationTrackStampsWrapPastTwoToThe32Ms)
+{
+	Rig rig;
+	rig.Time.Now += std::chrono::seconds(4294960);
+	JoinAll(rig, 1);
+	const NetId id = rig.Host->Rep.Spawn(1);
+	rig.Run(100);
+	rig.Client(0).Clear();
+	const Bytes data(4, 1);
+	const Entries entries{ { id, std::span<const uint8_t>(data) } };
+	for (int i = 0; i < 1000; i++)
+	{
+		rig.Host->Rep.SendTracks(rig.Host->S.Now(), entries);
+		rig.Step();
+	}
+	const std::vector<TrackEntry>& tracks = rig.Client(0).Tracks;
+	CHECK(tracks.size() > 900);
+	bool increasing = true;
+	for (size_t i = 1; i < tracks.size(); i++)
+	{
+		increasing &= tracks[i].Time > tracks[i - 1].Time;
+	}
+	CHECK(increasing);
+	CHECK(!tracks.empty() && tracks.back().Time > 4294967.296);
+}
+
+TEST(ReplicationSpawnAndSnapshotsRespectTheTransportsReliableCap)
+{
+	LogCapture log;
+	Rig rig(false, {}, 0.0, 0.0, 0.0f, 2000, 2000);
+	const std::vector<uint8_t> big(3000, 1);
+	CHECK(rig.Host->Rep.Spawn(1, HOST_SLOT, big) == NO_NET_ID);
+	CHECK(log.Errors() == 1);
+	const std::vector<uint8_t> medium(1000, 2);
+	for (int i = 0; i < 10; i++)
+	{
+		CHECK(rig.Host->Rep.Spawn(1, HOST_SLOT, medium) != NO_NET_ID);
+	}
+	JoinAll(rig, 1);
+	rig.Run(500);
+	CHECK(rig.Client(0).Rep.GetSyncState() == SyncState::Ready);
+	CHECK(rig.Client(0).Count(EK::Spawned) == 10);
+	CHECK(rig.Host->Rep.SlotSyncState(1) == SyncState::Ready);
+	CHECK(static_cast<Capped&>(rig.Host->Cond->Inner()).Dropped == 0);
+}
+
+TEST(ReplicationHostTimesOutASlotWhoseSnapshotNeverCompletes)
+{
+	LogCapture log;
+	ReplicationParams rp;
+	rp.SyncTimeout = 2.0;
+	Rig rig(false, rp, 0.0, 0.0, 0.0f, 64 * 1024, 500);
+	const std::vector<uint8_t> medium(1000, 2);
+	CHECK(rig.Host->Rep.Spawn(1, HOST_SLOT, medium) != NO_NET_ID);
+	JoinAll(rig, 1);
+	rig.Run(1000);
+	CHECK(rig.Host->Rep.SlotSyncState(1) == SyncState::Syncing);
+	CHECK(rig.Host->Count(EK::SyncFailed) == 0);
+	rig.Run(2500);
+	CHECK(rig.Host->Count(EK::SyncFailed) == 1);
+	CHECK(rig.Host->Events.back().Owner == 1 && rig.Host->Events.back().Failure == SyncFailure::Timeout);
+	CHECK(rig.Host->Rep.SlotSyncState(1) == SyncState::Syncing);
+	rig.Run(5000);
+	CHECK(rig.Host->Count(EK::SyncFailed) == 1);
+}
+
+TEST(ReplicationHostSyncDeadlineIgnoresAGapBetweenUpdates)
+{
+	ReplicationParams rp;
+	rp.SyncTimeout = 1.0;
+	Rig rig(false, rp, 0.1);
+	rig.Host->Rep.Spawn(1, HOST_SLOT);
+	rig.Join("A");
+	for (int i = 0; i < 300 && !(rig.Host->Rep.SlotSyncState(1) == SyncState::Syncing && rig.Host->Rep.QueuedBytes(1) == 0); i++)
+	{
+		rig.Step();
+	}
+	CHECK(rig.Host->Rep.SlotSyncState(1) == SyncState::Syncing);
+	rig.Host->Frozen = true;
+	rig.Run(3000);
+	rig.Host->Frozen = false;
+	rig.Run(1000);
+	CHECK(rig.Host->Count(EK::SyncFailed) == 0);
+	CHECK(rig.Host->Rep.SlotSyncState(1) == SyncState::Ready);
+	CHECK(rig.Client(0).Rep.GetSyncState() == SyncState::Ready);
+}
+
+TEST(ReplicationLateDoneAfterTheHostDeadlineLeavesBothSidesReady)
+{
+	ReplicationParams rp;
+	rp.SyncTimeout = 2.0;
+	Rig rig(false, rp, 1.2);
+	JoinAll(rig, 1, 12000);
+	CHECK(rig.Host->Count(EK::SyncFailed) >= 1);
+	CHECK(rig.Host->Rep.SlotSyncState(1) == SyncState::Ready);
+	CHECK(rig.Client(0).Rep.GetSyncState() == SyncState::Ready);
 }
