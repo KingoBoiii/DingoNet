@@ -951,7 +951,7 @@ clock except the TCP large-world test; the run stays about 33 s). Beyond the dec
 - **Send failure**: a failed `Session::Send` while draining keeps the outbox and retries at the next
   `Update` (one warning per sync).
 - **Client details**: a `Begin` that fails to decode is `DroppedMalformed` and leaves the sync alone; a
-  `Begin` also clears queued tracks, pending requests and the host-ms unwrap. The host accepts `Done`
+  `Begin` also clears queued tracks and pending requests (the host-ms unwrap is kept). The host accepts `Done`
   only from a `Syncing` slot whose `End` has gone out (a duplicate or early one is ignored).
 - **Stats**: `Sent` counts a reliable message queued behind a snapshot when it is queued, and the
   `WorldState` parts when they are sent.
@@ -963,6 +963,25 @@ clock except the TCP large-world test; the run stays about 33 s). Beyond the dec
 - A cross-OS `NetCheck` run with replication over UDP (Windows host, Linux client).
 - An Opus review of the whole v0.4 diff before the tag, with its findings fixed.
 - `VERSION` 0.4, README, `CLAUDE.md`, `CHANGELOG.md`, As-built notes here; the owner publishes `v0.4.0`.
+
+**As built (2026-12-08):**
+- The Opus review (`.claude/reviews/2026-12-08-v0.4-review.md`): 2 Medium, 3 Low, all fixed. F1: `AllowTransfer`
+  is asked for host-owned objects too (unset keeps "granted at once"). F2: `RelayBytesPerSource` (8 KB per client
+  slot per host `Update`, counted before the gen/owner checks; excess dropped, `RelayOverflowed()`). F3: `ToMs`
+  wraps at 2^32. F4: `Session::TransportLimits()`; `ChunkBytes`, settings and spawn bytes clamped to
+  `MaxReliableBytes`; a host-side sync deadline. F5: docs.
+- A Sonnet review of the fixes: R1 (Medium) the host deadline fired after a long gap between `Update`s and a late
+  `Done` was dropped; now a gap over `SyncTimeout` resets the progress stamps, the host raises `SyncFailed` once and
+  keeps the slot `Syncing`, so a late `Done` still makes it `Ready` (resending the snapshot was rejected: it
+  restarts the client's own timeout). R2, R3: docs.
+- `NetCheck` gained `--rep-host=`/`--rep-client=`: 40 objects synced at join (one ~20 KB, so chunked), live
+  spawns/despawns, a client-owned object and an ownership request, 5 s of 20 Hz `Pose<12>` tracks both ways
+  (≥ 90 % must arrive, checked within the encodings' error), and reclaim on leave. A client can't `Spawn`, so the
+  host spawns the client's object with the client as owner.
+- No wire change from the fixes: `k_SessionProtocol` 2, `k_ReplicationProtocol` 3. 290 tests on 3 configs × 2 OSes.
+- Cross-OS over UDP (Debug, WSL2 in bridged mode, no firewall rule): `--rep-*` passes with a Linux host and a
+  Windows client and the reverse (40 objects synced, 600 of 600 track entries valid, reclaim on leave);
+  `--udp-*` with a Windows host and a Linux client, 200/200 echoed.
 
 **Estimate:** about three days of agent time, one phase per session.
 
