@@ -1,7 +1,10 @@
 #include "SteamSocketsTransport.h"
 #include "SteamEndReason.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <format>
 #include <string>
 #include <string_view>
@@ -31,6 +34,8 @@ namespace Dingo::Net
 		constexpr int LANE_SEQUENCED = 2;
 		constexpr int LANE_COUNT = 3;
 		constexpr int END_NOT_IN_LOBBY = k_ESteamNetConnectionEnd_App_Min + 1;
+		constexpr int END_BUSY = k_ESteamNetConnectionEnd_App_Min + 2;
+		constexpr int END_SEND_FAILED = k_ESteamNetConnectionEnd_App_Min + 3;
 		constexpr size_t SEQUENCE_BYTES = 2;
 		constexpr int POLL_BATCH = 64;
 
@@ -59,6 +64,7 @@ namespace Dingo::Net
 			bool HasLast = false;
 			uint16_t LastSeq = 0;
 			bool WarnedShort = false;
+			bool WarnedSend = false;
 			PeerEvent EndEvent;
 		};
 
@@ -81,6 +87,26 @@ namespace Dingo::Net
 		std::unordered_map<HSteamNetConnection, Waiting> Pending;
 		std::vector<PeerEvent> Queued;
 		bool Closed = false;
+
+		SteamNetworkingConfigValue_t SendBuffer;
+
+		int OptionCount() const
+		{
+			return Params.SendBufferBytes > 0 ? 1 : 0;
+		}
+
+		const SteamNetworkingConfigValue_t* Options()
+		{
+			if (Params.SendBufferBytes == 0) return nullptr;
+			const size_t limit = static_cast<size_t>((std::numeric_limits<int32_t>::max)());
+			SendBuffer.SetInt32(k_ESteamNetworkingConfig_SendBufferSize, static_cast<int32_t>((std::min)(Params.SendBufferBytes, limit)));
+			return &SendBuffer;
+		}
+
+		static bool IsDead(ESteamNetworkingConnectionState state)
+		{
+			return state == k_ESteamNetworkingConnectionState_ClosedByPeer || state == k_ESteamNetworkingConnectionState_ProblemDetectedLocally;
+		}
 
 		bool IsClient() const
 		{
@@ -235,8 +261,17 @@ namespace Dingo::Net
 			}
 			else if (state == k_ESteamNetworkingConnectionState_ClosedByPeer || state == k_ESteamNetworkingConnectionState_ProblemDetectedLocally)
 			{
-				if (!conn.Announced && info.m_eEndReason == END_NOT_IN_LOBBY)
-					End(conn, DisconnectReason::ConnectFailed, "not in the lobby");
+				if (!conn.Announced)
+				{
+					if (info.m_eEndReason == END_NOT_IN_LOBBY)
+						End(conn, DisconnectReason::ConnectFailed, "not in the lobby");
+					else if (info.m_eEndReason == END_BUSY)
+						End(conn, DisconnectReason::ConnectFailed, "the host is busy (too many pending connections)");
+					else
+						End(conn, DisconnectReason::ConnectFailed, std::format("STEAM {}: {}", static_cast<int>(info.m_eEndReason), info.m_szEndDebug));
+				}
+				else if (info.m_eEndReason == END_SEND_FAILED)
+					End(conn, DisconnectReason::Error, "the peer closed the connection after a failed reliable send");
 				else
 					End(conn, Internal::MapEndReason(info.m_eEndReason), std::format("STEAM {}: {}", static_cast<int>(info.m_eEndReason), info.m_szEndDebug));
 			}
@@ -254,21 +289,32 @@ namespace Dingo::Net
 			return;
 		}
 
-		if (state != k_ESteamNetworkingConnectionState_Connecting || Listen == k_HSteamListenSocket_Invalid || info.m_hListenSocket != Listen)
-			return;
+		if (Listen == k_HSteamListenSocket_Invalid || info.m_hListenSocket != Listen) return;
+		if (state != k_ESteamNetworkingConnectionState_Connecting && !IsDead(state)) return;
 
 		SteamNetConnectionInfo_t current;
-		if (!Sockets->GetConnectionInfo(handle, &current) || current.m_eState != k_ESteamNetworkingConnectionState_Connecting) return;
+		if (!Sockets->GetConnectionInfo(handle, &current) || current.m_hListenSocket != Listen) return;
+		if (IsDead(current.m_eState))
+		{
+			Sockets->CloseConnection(handle, 0, nullptr, false);
+			return;
+		}
+		if (state != k_ESteamNetworkingConnectionState_Connecting || current.m_eState != k_ESteamNetworkingConnectionState_Connecting) return;
 
 		const uint64_t from = info.m_identityRemote.GetSteamID64();
-		const bool allowed = Allow && Allow(from);
+		if (!Allow)
+		{
+			Sockets->CloseConnection(handle, END_NOT_IN_LOBBY, "not in the lobby", false);
+			return;
+		}
+		const bool allowed = Allow(from);
 		if (!Usable()) return;
 		if (allowed)
 			Accept(handle, from);
 		else if (Pending.size() >= Params.MaxPendingConnects)
 		{
 			Say(LogLevel::Warn, std::format("refused a Steam connection from {} (already {} waiting)", from, Params.MaxPendingConnects));
-			Sockets->CloseConnection(handle, END_NOT_IN_LOBBY, "too many pending connections", false);
+			Sockets->CloseConnection(handle, END_BUSY, "too many pending connections", false);
 		}
 		else
 			Pending.emplace(handle, Waiting{ from, Now() + Params.AdmitWait });
@@ -287,7 +333,8 @@ namespace Dingo::Net
 		impl.Utils = utils;
 		impl.Allow = std::move(allowed);
 		impl.Params = std::move(params);
-		impl.Listen = sockets->CreateListenSocketP2P(impl.Params.VirtualPort, 0, nullptr);
+		if (!impl.Allow) impl.Say(LogLevel::Warn, "Steam host has no `allowed` callback: every connection is refused");
+		impl.Listen = sockets->CreateListenSocketP2P(impl.Params.VirtualPort, impl.OptionCount(), impl.Options());
 		if (impl.Listen == k_HSteamListenSocket_Invalid)
 		{
 			impl.Say(LogLevel::Error, std::format("could not listen on Steam virtual port {}", impl.Params.VirtualPort));
@@ -325,7 +372,7 @@ namespace Dingo::Net
 			impl.Closed = true;
 			return nullptr;
 		}
-		const HSteamNetConnection handle = sockets->ConnectP2P(Identity(hostSteamId), impl.Params.VirtualPort, 0, nullptr);
+		const HSteamNetConnection handle = sockets->ConnectP2P(Identity(hostSteamId), impl.Params.VirtualPort, impl.OptionCount(), impl.Options());
 		if (handle == k_HSteamNetConnection_Invalid)
 		{
 			impl.Say(LogLevel::Error, std::format("could not connect to {} on Steam virtual port {}", hostSteamId, impl.Params.VirtualPort));
@@ -411,7 +458,19 @@ namespace Dingo::Net
 		impl.Sockets->SendMessages(1, &message, &result);
 		if (result <= 0)
 		{
-			impl.Say(LogLevel::Error, std::format("Steam send of {} bytes to {} failed (EResult {})", data.size(), conn.SteamId, static_cast<int>(-result)));
+			const int code = static_cast<int>(-result);
+			if (delivery == Delivery::Reliable)
+			{
+				impl.Say(LogLevel::Error, std::format("Steam reliable send of {} bytes to {} failed (EResult {}); closing the connection", data.size(), conn.SteamId, code));
+				impl.Sockets->CloseConnection(handle, END_SEND_FAILED, "reliable send failed", false);
+				conn.Freed = true;
+				impl.End(conn, DisconnectReason::Error, std::format("reliable send failed (EResult {})", code));
+			}
+			else if (!conn.WarnedSend)
+			{
+				conn.WarnedSend = true;
+				impl.Say(LogLevel::Error, std::format("Steam send of {} bytes to {} failed (EResult {}); further failures on this connection are not logged", data.size(), conn.SteamId, code));
+			}
 			return;
 		}
 		BytesOut += data.size();

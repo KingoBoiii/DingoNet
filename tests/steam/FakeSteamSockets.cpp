@@ -201,6 +201,8 @@ namespace FakeSteam
 		connection.Peer = peer;
 		connection.Listen = listen;
 		connection.Incoming = true;
+		const auto buffer = m_ListenSendBuffers.find(listen);
+		connection.SendBuffer = buffer == m_ListenSendBuffers.end() ? 0 : buffer->second;
 		connection.Created = m_Network.Now();
 		SetState(handle, connection, k_ESteamNetworkingConnectionState_Connecting);
 		return handle;
@@ -273,6 +275,14 @@ namespace FakeSteam
 		if (lane >= connection->Lanes || size > static_cast<size_t>(k_cbMaxSteamNetworkingSocketsMessageSizeSend))
 		{
 			return k_EResultInvalidParam;
+		}
+		if (connection->FailWith != k_EResultOK)
+		{
+			return connection->FailWith;
+		}
+		if (connection->SendBuffer > 0 && UnreadBytesToPeer(*connection) + size > static_cast<size_t>(connection->SendBuffer))
+		{
+			return k_EResultLimitExceeded;
 		}
 		Inbound message;
 		const auto* bytes = static_cast<const uint8_t*>(data);
@@ -369,14 +379,64 @@ namespace FakeSteam
 		return out;
 	}
 
-	HSteamListenSocket FakeSteamSockets::CreateListenSocketP2P(int virtualPort, int options, const SteamNetworkingConfigValue_t*)
+	int FakeSteamSockets::SendBufferOf(int options, const SteamNetworkingConfigValue_t* values)
+	{
+		int bytes = 0;
+		for (int i = 0; i < options; i++)
+		{
+			if (values[i].m_eValue == k_ESteamNetworkingConfig_SendBufferSize && values[i].m_eDataType == k_ESteamNetworkingConfig_Int32)
+			{
+				bytes = values[i].m_val.m_int32;
+			}
+			else
+			{
+				ReportUnsupported("an option other than SendBufferSize");
+			}
+		}
+		return bytes;
+	}
+
+	void FakeSteamSockets::SetSendBuffer(HSteamNetConnection conn, int bytes)
+	{
+		if (Connection* connection = Find(conn))
+		{
+			connection->SendBuffer = bytes;
+		}
+	}
+
+	void FakeSteamSockets::FailSends(HSteamNetConnection conn, EResult result)
+	{
+		if (Connection* connection = Find(conn))
+		{
+			connection->FailWith = result;
+		}
+	}
+
+	size_t FakeSteamSockets::UnreadBytesToPeer(const Connection& connection) const
+	{
+		size_t bytes = 0;
+		for (const Inbound& message : connection.Outgoing)
+		{
+			bytes += message.Data.size();
+		}
+		if (const FakeSteamSockets* remote = m_Network.FindSockets(connection.Remote))
+		{
+			if (const Connection* peer = remote->Find(connection.Peer))
+			{
+				for (const Inbound& message : peer->Inbox)
+				{
+					bytes += message.Data.size();
+				}
+			}
+		}
+		return bytes;
+	}
+
+	HSteamListenSocket FakeSteamSockets::CreateListenSocketP2P(int virtualPort, int options, const SteamNetworkingConfigValue_t* values)
 	{
 		Calls++;
-		if (options > 0)
-		{
-			ReportUnsupported("CreateListenSocketP2P with options");
-			return 0;
-		}
+		const int sendBuffer = SendBufferOf(options, values);
+		if (options > 0) LastListenSendBuffer = sendBuffer;
 		for (const auto& entry : m_Listens)
 		{
 			if (entry.second == virtualPort)
@@ -386,17 +446,15 @@ namespace FakeSteam
 		}
 		const HSteamListenSocket socket = m_Network.NextHandle();
 		m_Listens[socket] = virtualPort;
+		m_ListenSendBuffers[socket] = sendBuffer;
 		return socket;
 	}
 
-	HSteamNetConnection FakeSteamSockets::ConnectP2P(const SteamNetworkingIdentity& remote, int virtualPort, int options, const SteamNetworkingConfigValue_t*)
+	HSteamNetConnection FakeSteamSockets::ConnectP2P(const SteamNetworkingIdentity& remote, int virtualPort, int options, const SteamNetworkingConfigValue_t* values)
 	{
 		Calls++;
-		if (options > 0)
-		{
-			ReportUnsupported("ConnectP2P with options");
-			return 0;
-		}
+		const int sendBuffer = SendBufferOf(options, values);
+		if (options > 0) LastConnectSendBuffer = sendBuffer;
 		if (remote.m_eType != k_ESteamNetworkingIdentityType_SteamID)
 		{
 			return 0;
@@ -405,6 +463,7 @@ namespace FakeSteam
 		const HSteamNetConnection handle = m_Network.NextHandle();
 		Connection& connection = m_Connections[handle];
 		connection.Remote = target;
+		connection.SendBuffer = sendBuffer;
 		SetState(handle, connection, k_ESteamNetworkingConnectionState_Connecting);
 
 		FakeSteamSockets* peer = target != m_Self ? m_Network.FindSockets(target) : nullptr;
@@ -455,6 +514,7 @@ namespace FakeSteam
 		Calls++;
 		if (!Find(conn))
 		{
+			WastedCloses++;
 			return false;
 		}
 		DestroyConnection(conn, reason, debug ? debug : "", linger);

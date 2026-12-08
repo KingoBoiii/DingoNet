@@ -38,6 +38,7 @@
 //   With linger the peer keeps the reliable messages it had not read yet; without, all of them are
 //   dropped. Unreliable messages are dropped either way. A ClosedByPeer connection stays readable.
 // - Closing a listen socket closes every connection that came in through it.
+// - Send buffers: only k_ESteamNetworkingConfig_SendBufferSize is accepted as an option; see SetSendBuffer.
 // - Every call into a stub that is not modelled reports a test failure and returns a default.
 
 namespace FakeSteam
@@ -92,6 +93,16 @@ namespace FakeSteam
 
 		int Calls = 0;
 		std::vector<SentMessage> Sent;
+		int WastedCloses = 0;
+
+		// The k_ESteamNetworkingConfig_SendBufferSize last passed to CreateListenSocketP2P / ConnectP2P (-1: none).
+		int LastListenSendBuffer = -1;
+		int LastConnectSendBuffer = -1;
+		// A send fails with LimitExceeded when the bytes the peer has not read yet plus the new message pass a
+		// connection's send buffer (0: no limit; a connection takes its listen socket's or ConnectP2P's option).
+		void SetSendBuffer(HSteamNetConnection conn, int bytes);
+		// Every send on the connection fails with this result (k_EResultOK: none).
+		void FailSends(HSteamNetConnection conn, EResult result);
 
 		HSteamListenSocket CreateListenSocketIP(const SteamNetworkingIPAddr&, int, const SteamNetworkingConfigValue_t*) override;
 		HSteamNetConnection ConnectByIPAddress(const SteamNetworkingIPAddr&, int, const SteamNetworkingConfigValue_t*) override;
@@ -165,6 +176,8 @@ namespace FakeSteam
 			HSteamNetPollGroup Group = 0;
 			int Lanes = 1;
 			int64 NextNumber = 1;
+			int SendBuffer = 0;
+			EResult FailWith = k_EResultOK;
 			std::deque<Inbound> Inbox;
 			std::vector<Inbound> Outgoing;
 			std::map<uint16, std::vector<Inbound>> Reordering;
@@ -175,6 +188,8 @@ namespace FakeSteam
 		const Connection* Find(HSteamNetConnection conn) const;
 		void SetState(HSteamNetConnection handle, Connection& connection, ESteamNetworkingConnectionState state);
 		void Post(HSteamNetConnection handle, const Connection& connection, ESteamNetworkingConnectionState oldState);
+		static int SendBufferOf(int options, const SteamNetworkingConfigValue_t* values);
+		size_t UnreadBytesToPeer(const Connection& connection) const;
 		HSteamNetConnection AcceptIncoming(uint64_t from, HSteamNetConnection peer, HSteamListenSocket listen);
 		void PeerAccepted(HSteamNetConnection handle);
 		void PeerClosed(HSteamNetConnection handle, int reason, const std::string& debug, bool linger);
@@ -189,6 +204,7 @@ namespace FakeSteam
 		uint64_t m_Self;
 		std::map<HSteamNetConnection, Connection> m_Connections;
 		std::map<HSteamListenSocket, int> m_Listens;
+		std::map<HSteamListenSocket, int> m_ListenSendBuffers;
 		std::map<HSteamNetPollGroup, bool> m_Groups;
 		std::map<uint16, UnreliableFaults> m_Faults;
 		std::mt19937 m_Rng{ 1 };

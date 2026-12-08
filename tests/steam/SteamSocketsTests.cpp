@@ -275,9 +275,196 @@ TEST(SteamSocketsPendingCapRefusesTheOverflowAtOnce)
 	p.From(*second);
 	CHECK(p.Events.empty());
 	p.From(*third);
-	CHECK(p.Events.size() == 1 && p.Events[0].Reason == DisconnectReason::ConnectFailed && p.Events[0].Detail.find("not in the lobby") != std::string::npos);
+	CHECK(p.Events.size() == 1 && p.Events[0].Reason == DisconnectReason::ConnectFailed && p.Events[0].Detail.find("busy") != std::string::npos);
+	CHECK(p.Events[0].Detail.find("not in the lobby") == std::string::npos);
 	CHECK(rig.HostLogs.Warns == 1);
 	CHECK(rig.Net.Sockets(HOST).Connections().size() == 2);
+}
+
+TEST(SteamSocketsAReliableSendSteamRefusesEndsTheConnectionWithError)
+{
+	Rig rig;
+	rig.Open();
+	auto& hostSockets = rig.Net.Sockets(HOST);
+	hostSockets.SetSendBuffer(OnlyConnection(hostSockets), 1000);
+	const Bytes chunk(600, 5);
+	rig.Host->Send(1, chunk, Delivery::Reliable);
+	CHECK(rig.HostLogs.Errors == 0);
+	rig.Host->Send(1, chunk, Delivery::Reliable);
+	CHECK(rig.HostLogs.Errors == 1);
+	rig.Host->Send(1, chunk, Delivery::Reliable);
+	CHECK(rig.HostLogs.Errors == 1);
+
+	Polled host;
+	host.From(*rig.Host);
+	CHECK(host.Events.size() == 1 && host.Events[0].Type == Kind::Disconnected && host.Events[0].Peer == 1 && host.Events[0].Reason == DisconnectReason::Error);
+	CHECK(hostSockets.Connections().empty() && rig.Host->SteamIdOf(1) == 0);
+
+	rig.Settle();
+	Polled client;
+	client.From(*rig.Client);
+	CHECK(client.Events.size() == 1 && client.Events[0].Type == Kind::Disconnected && client.Events[0].Reason == DisconnectReason::Error);
+	CHECK(client.Packets.size() <= 1);
+	CHECK(rig.Net.Sockets(ANN).Connections().empty());
+	host.From(*rig.Host);
+	CHECK(host.Events.empty());
+}
+
+TEST(SteamSocketsAnUnreliableSendSteamRefusesIsLoggedOncePerConnectionAndKeepsItUp)
+{
+	Rig rig;
+	rig.Open();
+	auto& hostSockets = rig.Net.Sockets(HOST);
+	hostSockets.SetSendBuffer(OnlyConnection(hostSockets), 100);
+	const Bytes packet(80, 1);
+	rig.Host->Send(1, packet, Delivery::Unreliable);
+	CHECK(rig.HostLogs.Errors == 0);
+	for (int i = 0; i < 5; i++)
+	{
+		rig.Host->Send(1, packet, i % 2 == 0 ? Delivery::Unreliable : Delivery::UnreliableSequenced);
+	}
+	CHECK(rig.HostLogs.Errors == 1);
+
+	rig.Settle();
+	Polled host;
+	host.From(*rig.Host);
+	CHECK(host.Events.empty() && hostSockets.Connections().size() == 1);
+	Polled client;
+	client.From(*rig.Client);
+	CHECK(client.Events.empty() && client.Packets.size() == 1);
+	hostSockets.SetSendBuffer(OnlyConnection(hostSockets), 10);
+	rig.Host->Send(1, packet, Delivery::Unreliable);
+	rig.Host->Send(1, packet, Delivery::UnreliableSequenced);
+	CHECK(rig.HostLogs.Errors == 1);
+	CHECK(hostSockets.Connections().size() == 1);
+}
+
+TEST(SteamSocketsAOneMegabyteReliableBurstWithinTheDefaultBufferArrivesWhole)
+{
+	Rig rig;
+	rig.Open();
+	const Bytes chunk(64 * 1024, 9);
+	for (int i = 0; i < 16; i++)
+	{
+		rig.Host->Send(1, chunk, Delivery::Reliable);
+	}
+	CHECK(rig.HostLogs.Errors == 0);
+	Polled client;
+	size_t total = 0;
+	size_t count = 0;
+	client.From(*rig.Client);
+	for (const Packet& packet : client.Packets)
+	{
+		total += packet.Data.size();
+		count++;
+	}
+	CHECK(count == 16 && total == 16 * chunk.size() && client.Events.empty());
+}
+
+TEST(SteamSocketsDisconnectWithAQueuedClosedByPeerClosesNothingTwice)
+{
+	Rig rig;
+	rig.Open();
+	rig.Net.Sockets(ANN).CloseConnection(OnlyConnection(rig.Net.Sockets(ANN)), 0, nullptr, false);
+	rig.Host->Disconnect(1);
+	rig.Settle();
+	CHECK(rig.Net.Sockets(HOST).WastedCloses == 0);
+	CHECK(rig.Net.Sockets(HOST).Connections().empty());
+	rig.Client->Close();
+}
+
+TEST(SteamSocketsPassesTheSendBufferOptionToSteam)
+{
+	Rig rig;
+	rig.Open();
+	CHECK(rig.Net.Sockets(HOST).LastListenSendBuffer == 4 * 1024 * 1024);
+	CHECK(rig.Net.Sockets(ANN).LastConnectSendBuffer == 4 * 1024 * 1024);
+
+	Rig custom;
+	SteamSocketsParams params = custom.Params(custom.HostLogs);
+	params.SendBufferBytes = 123456;
+	custom.Host = custom.MakeHost(HOST, [](uint64_t) { return true; }, params);
+	custom.Client = custom.MakeClient(ANN, HOST, params);
+	CHECK(custom.Net.Sockets(HOST).LastListenSendBuffer == 123456 && custom.Net.Sockets(ANN).LastConnectSendBuffer == 123456);
+
+	Rig none;
+	params.SendBufferBytes = 0;
+	none.Host = none.MakeHost(HOST, [](uint64_t) { return true; }, params);
+	none.Client = none.MakeClient(ANN, HOST, params);
+	CHECK(none.Net.Sockets(HOST).LastListenSendBuffer == -1 && none.Net.Sockets(ANN).LastConnectSendBuffer == -1);
+}
+
+TEST(SteamSocketsAcceptedConnectionsInheritTheListenSocketsSendBuffer)
+{
+	Rig rig;
+	SteamSocketsParams params = rig.Params(rig.HostLogs);
+	params.SendBufferBytes = 1000;
+	rig.Host = rig.MakeHost(HOST, [](uint64_t) { return true; }, params);
+	rig.Client = rig.MakeClient(ANN, HOST, rig.Params(rig.ClientLogs));
+	rig.Settle();
+	Polled p;
+	p.From(*rig.Host);
+	p.From(*rig.Client);
+	const Bytes chunk(600, 5);
+	rig.Host->Send(1, chunk, Delivery::Reliable);
+	CHECK(rig.HostLogs.Errors == 0);
+	rig.Host->Send(1, chunk, Delivery::Reliable);
+	CHECK(rig.HostLogs.Errors == 1);
+}
+
+TEST(SteamSocketsFreesAnIncomingConnectionThatEndedBeforeTheHostHandledIt)
+{
+	Rig rig;
+	rig.Host = rig.MakeHost(HOST, [](uint64_t) { return true; }, rig.Params(rig.HostLogs));
+	rig.Client = rig.MakeClient(ANN, HOST, rig.Params(rig.ClientLogs));
+	CHECK(rig.Net.Sockets(HOST).Connections().size() == 1);
+	rig.Client->Close();
+	rig.Settle();
+	Polled host;
+	host.From(*rig.Host);
+	CHECK(host.Events.empty());
+	CHECK(rig.Net.Sockets(HOST).Connections().empty());
+	CHECK(rig.Net.Sockets(HOST).WastedCloses == 0);
+}
+
+TEST(SteamSocketsAClientThatNeverConnectedReportsConnectFailed)
+{
+	Rig rig;
+	rig.Client = rig.MakeClient(ANN, HOST, rig.Params(rig.ClientLogs));
+	rig.Settle();
+	Polled client;
+	client.From(*rig.Client);
+	CHECK(client.Events.size() == 1 && client.Events[0].Type == Kind::Disconnected);
+	CHECK(client.Events[0].Reason == DisconnectReason::ConnectFailed && client.Events[0].Detail.find("STEAM") != std::string::npos);
+
+	Rig timeout;
+	timeout.Host = timeout.MakeHost(HOST, [](uint64_t) { return false; }, timeout.Params(timeout.HostLogs, std::chrono::milliseconds(100000)));
+	timeout.Client = timeout.MakeClient(ANN, HOST, timeout.Params(timeout.ClientLogs));
+	timeout.Settle();
+	timeout.Net.AdvanceClock(FakeSteam::CONNECT_TIMEOUT);
+	timeout.Net.Sockets(HOST).ExpirePending();
+	timeout.Settle();
+	client.From(*timeout.Client);
+	CHECK(client.Events.size() == 1 && client.Events[0].Reason == DisconnectReason::ConnectFailed);
+}
+
+TEST(SteamSocketsAHostWithNoAllowedRefusesAtOnceAndWarnsOnce)
+{
+	Rig rig;
+	rig.Host = rig.MakeHost(HOST, nullptr, rig.Params(rig.HostLogs));
+	CHECK(rig.Host && rig.HostLogs.Warns == 1);
+	rig.Client = rig.MakeClient(ANN, HOST, rig.Params(rig.ClientLogs));
+	auto second = rig.MakeClient(BOB, HOST, rig.Params(rig.ClientLogs));
+	rig.Settle();
+	Polled host;
+	Polled client;
+	host.From(*rig.Host);
+	client.From(*rig.Client);
+	CHECK(host.Events.empty() && rig.HostLogs.Warns == 1);
+	CHECK(client.Events.size() == 1 && client.Events[0].Reason == DisconnectReason::ConnectFailed && client.Events[0].Detail.find("not in the lobby") != std::string::npos);
+	CHECK(rig.Net.Sockets(HOST).Connections().empty());
+	client.From(*second);
+	CHECK(client.Events.size() == 1 && client.Events[0].Reason == DisconnectReason::ConnectFailed);
 }
 
 TEST(SteamSocketsEachDeliveryTravelsOnItsOwnLane)

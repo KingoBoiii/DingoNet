@@ -41,9 +41,13 @@ and `OnlineTransport` picks it or `UdpTransport` at run time. Both ship as sourc
   `JoinOnline(sockets, utils, hostSteamId, OnlineAddress{ address, port }, ...)` return a
   `SteamSocketsTransport` while Steam is up and a `UdpTransport` otherwise. The join address is optional,
   but without Steam and without an address `JoinOnline` returns null.
+- Use `SteamNetworkingSockets()` (the client interfaces) only, not the game-server ones. A null `allowed` refuses
+  every connection. Both ends must take the same path (Steam or UDP).
 - Pump `SteamAPI_RunCallbacks()` and the transport's `Poll` once a frame, from one thread. Destroy
   the transport before `SteamAPI_Shutdown()`, or pass `IsAlive`.
 - The source is built against the interface versions `SteamNetworkingSockets012` and
-  `SteamNetworkingUtils004` and fails to compile against any other (a `static_assert`).
+  `SteamNetworkingUtils004` and fails to compile against any other (a `static_assert`). It is tested
+  with the Steamworks SDK that ships those versions (binaries dated March 2026); any SDK release with
+  the same two interfaces works.
 - DingoNet redistributes no Steamworks file. The game takes the SDK from Valve under the Steamworks
   SDK Access Agreement.
