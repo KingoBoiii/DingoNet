@@ -8,7 +8,7 @@
 - Phase 4 `OnlineTransport` (`HostOnline`/`JoinOnline`): a `SteamSocketsTransport` while Steam is up, else a `UdpTransport` (also when Steam is up but `Listen`/`Connect` returns null). `SteamTransport` stays unchanged.
 - The Opus pre-tag review (`.claude/reviews/2026-12-08-v0.5-review.md`, F1 High, F2-F4 Low, N1-N5) is fixed; the Sonnet review of the fixes (a double `CloseConnection`, the remote reading `Closed` instead of `Error`, weak tests) is fixed too.
 - Source drop only: the core library and its API are unchanged. The session wire is unchanged (`k_SessionProtocol` stays 2, `k_ReplicationProtocol` stays 3); both ends must take the same transport. 290 core tests and 61 Steam tests (`--steam-sdk`, on a fake Steam) on Windows and Linux in Debug, Release and Distribution, plus the default build.
-- Released `v0.5.0`, build 99, 2026-12-08.
+- Released `v0.5.0`, build 102, 2026-12-08.
 
 ## v0.4.0
 
