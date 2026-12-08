@@ -1,6 +1,7 @@
 #include "TestFramework.h"
 
 #include "SessionMessages.h"
+#include "FakeSteamCallbacks.h"
 #include "SteamTransport.h"
 #include "TransportTestUtils.h"
 
@@ -27,59 +28,6 @@
 #include <vector>
 
 using namespace Dingo::Net;
-
-// Stands in for steam_api's callback manager, which CCallbackBase befriends.
-class CCallbackMgr
-{
-public:
-	static void Register(CCallbackBase* callback, int id)
-	{
-		callback->m_nCallbackFlags = static_cast<uint8>(callback->m_nCallbackFlags | CCallbackBase::k_ECallbackFlagsRegistered);
-		callback->m_iCallback = id;
-		Callbacks().push_back(callback);
-	}
-
-	static void Unregister(CCallbackBase* callback)
-	{
-		callback->m_nCallbackFlags = static_cast<uint8>(callback->m_nCallbackFlags & ~CCallbackBase::k_ECallbackFlagsRegistered);
-		std::erase(Callbacks(), callback);
-	}
-
-	template<typename T>
-	static void Dispatch(T& param)
-	{
-		const std::vector<CCallbackBase*> callbacks = Callbacks();
-		for (CCallbackBase* callback : callbacks)
-		{
-			if (callback->m_iCallback == T::k_iCallback)
-			{
-				callback->Run(&param);
-			}
-		}
-	}
-
-	static size_t Count()
-	{
-		return Callbacks().size();
-	}
-
-private:
-	static std::vector<CCallbackBase*>& Callbacks()
-	{
-		static std::vector<CCallbackBase*> s_Callbacks;
-		return s_Callbacks;
-	}
-};
-
-S_API void S_CALLTYPE SteamAPI_RegisterCallback(CCallbackBase* callback, int id)
-{
-	CCallbackMgr::Register(callback, id);
-}
-
-S_API void S_CALLTYPE SteamAPI_UnregisterCallback(CCallbackBase* callback)
-{
-	CCallbackMgr::Unregister(callback);
-}
 
 namespace
 {

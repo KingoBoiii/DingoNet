@@ -125,6 +125,7 @@ if _OPTIONS["steam-sdk"] then
 			"steam/SteamTransport.h",
 			"steam/SteamTransport.cpp",
 			"tests/steam/**.cpp",
+			"tests/steam/**.h",
 			"tests/*.h",
 			"tests/Main.cpp",
 			"tests/NetCheck.cpp"
