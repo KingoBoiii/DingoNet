@@ -14,9 +14,16 @@ This file moves to the DingoNet repo (`.claude/plans/`) in phase 1 and is remove
 - **Consumption**: a **prebuilt package**, laid out like the engine package Headstone vendors
   (`Headstone/scripts/fetch-engine.ps1`): release zips per configuration, unpacked to
   `vendor/DingoNet/{include, lib/<Config>, VERSION.txt}`.
-- **Engine-free core**: the `DingoNet` library includes no DingoEngine header and no glm. It logs
-  through a handler the game installs. A thin `DingoNet-Engine` library (a `NetLayer`, scene
-  replication) comes in v0.4 and is the only part that links the engine.
+- **Engine-free, always** (revised 2026-12-08): the `DingoNet` library includes no DingoEngine header
+  and no glm, and it logs through a handler the game installs. There is no `DingoNet-Engine` library:
+  the engine integration (a `NetLayer`, UUID ↔ `NetId` mapping) lives in the DingoEngine repo as an
+  optional module that vendors the prebuilt package, the same way a game does. Everything that does
+  not need `Scene`, `Entity`, glm or engine logging stays here, so a game without the engine gets it
+  too.
+- **Extension by composition** (2026-12-08): games and the engine plug in their own `Transport`
+  implementations. The built-in transports stay `final`; a transport is extended by wrapping it in a
+  `TransportDecorator` (as `Conditioner` wraps one), and a setting a game needs becomes a field of its
+  `*Params` struct, never a virtual hook into its internals.
 - **Cross-platform from v0.1** (2026-10-13, a hard requirement): Windows (MSVC, v145) and Linux
   (GCC ≥ 13, x86-64), the engine's two platforms. Every phase builds and passes its tests on both
   (Linux locally through WSL2); there is a package and a CI job for each. Rules:
@@ -30,7 +37,8 @@ This file moves to the DingoNet repo (`.claude/plans/`) in phase 1 and is remove
   - macOS is not a target (the engine doesn't build there), but nothing may rule it out.
 - **Its own repository** (2026-10-13): `KingoBoiii/DingoNet`, cloned beside the engine at
   `D:\Git\Github\KingoBoiii\DingoNet`. Its own code, issues, `CLAUDE.md`, `.claude/plans/` and
-  `.claude/reviews/`; the engine repo never vendors or builds it.
+  `.claude/reviews/`; the engine repo never builds it, and from its networking module on it vendors
+  the prebuilt package.
 - **Its own versions**, independent of the engine's:
   - `VERSION` holds `major.minor`; CI appends the commit count as the build number and writes
     `include/DingoNet/BuildInfo.h` (`DN_VERSION_*`, `Dingo::Net::GetVersion()`), as the engine does.
@@ -38,9 +46,8 @@ This file moves to the DingoNet repo (`.claude/plans/`) in phase 1 and is remove
   - The library version is not the wire version: the session layer's own handshake carries
     `k_SessionProtocol` (bumped only when DingoNet's session messages change), beside the game's
     protocol number and content hash. A patch release never changes the wire.
-  - Engine compatibility: the core has none. From v0.4, `DingoNet-Engine` builds against a pinned
-    engine package (fetched like Headstone's `fetch-engine.ps1`), and the README keeps a table of
-    DingoNet version → minimum engine version.
+  - Engine compatibility: none on this side. The engine pins the DingoNet version it vendors, as
+    Headstone does; DingoNet never pins an engine version.
 - **Repo created** 2026-10-13 (public), phase 1 built and verified on Windows and Linux, not yet committed.
 
 ## What Headstone has today
@@ -89,8 +96,8 @@ build), `Net/Mirror.*` until v0.2 makes it generic.
 | **v0.1 Extract** | Bytes, Transport, TCP (Winsock + POSIX), Loopback, Conditioner, Session (configurable), Steam as a source drop, Windows and Linux packages + CI | Headstone runs on the package with no gameplay change; its net tests and a 2-instance soak pass; DingoNet-Tests pass on both OSes, a Windows host and a Linux client included |
 | v0.2 Structure | Message registry (replaces the dispatch `switch`), session epoch, generic `Mirror<T>` interpolation | Headstone dispatches through the registry, has no hand-written stale-packet guards, and builds its mirror on the toolkit |
 | v0.3 UDP | `UdpTransport` on ENet, LAN discovery (`LanHost`, `LanBrowser`) | A Windows host and a Linux client find each other on a LAN and play over UDP without Steam |
-| v0.4 Engine bridge | `DingoNet-Engine`: `NetLayer`, UUID-keyed scene replication (`IDComponent`, `Scene::GetEntityByUUID`, `Scene.h:208`) | 2–4 player co-op retrofitted onto a second example (the roadmap showcase) |
-| v1.0 Module | Packaged as an optional engine module, documented | Listed under the engine roadmap's Modules |
+| v0.4 Generic core | Extension points (`TransportDecorator`, `Capabilities`, a written transport contract, a shipped conformance kit), engine-free replication (#6), poses (#7), late join (#8) | A transport written outside the library passes the conformance kit; four clients replicate owner-authoritative objects and late-join over UDP at 10 % loss in the tests; Windows and Linux |
+| v1.0 Module | The engine's networking module, in the DingoEngine repo: vendors the package, adds a `NetLayer` and maps `IDComponent` UUIDs (`Scene::GetEntityByUUID`, `Scene.h:208`) to `NetId`s; 2–4 player co-op retrofitted onto a second example (the roadmap showcase) | Listed under the engine roadmap's Modules; the API has survived two games |
 
 ## v0.1 — Extract
 
@@ -709,6 +716,86 @@ rollback or determinism; singleplayer is a loopback host that owns everything. I
 
 None of the fixes touches the session wire: `k_SessionProtocol` stays 2, and replication uses
 game-range ids (#6) with a `k_ReplicationProtocol` the game folds into `ContentHash`.
+
+## v0.4 — Generic core (planned 2026-12-08)
+
+**Why the plan changed.** v0.4 was a `DingoNet-Engine` library that linked the engine. Instead, the
+engine vendors the prebuilt package and owns its integration (see Decisions), so this repo never
+builds against an engine. That makes the library's own extension points the contract the engine is
+built on: a custom transport, a wrapper around a built-in one, and an engine-free replication core
+keyed by plain `NetId`s, which the engine maps to scene UUIDs on its side. Issues #6–#8 (label
+`physics-coop`) hold the replication designs; their text still says "v0.4's `DingoNet-Engine` maps
+them to scene UUIDs", which now means the engine module. #4 is done by v0.3 (`UdpTransport`,
+`UnreliableSequenced`, `IsUnreliable`): close it in phase 1 after checking its acceptance list.
+
+**Serialization stays where it is.** A transport moves opaque bytes. Game messages serialize with
+`Write(ByteWriter&)` / `Read(ByteReader&)`, `Encode` prepends the id byte, the session prepends the
+epoch stamp, and only then does a transport add its own framing (TCP's length prefix, ENet packets,
+Steam messages). A custom transport or a decorator never parses game messages.
+
+### Phase 1 — extension points (~5 h, Sonnet)
+
+- **`TransportDecorator`** (`Transport.h`): a `Transport` that owns an inner one
+  (`std::unique_ptr<Transport>`), forwards all five calls, and exposes `Inner()`. A wrapper overrides
+  only what it changes (compression, encryption, metrics, capture). `BytesIn`/`BytesOut` of a
+  decorator count what crosses its own boundary; the inner transport keeps its own. `Describe()`
+  defaults to the inner one's. `Conditioner` moves onto it with no behaviour change.
+- **`final` everywhere**: `SteamTransport` gets the `final` that TCP, UDP, loopback and `Conditioner`
+  already have.
+- **`Capabilities()`**: a virtual on `Transport` with a default, returning `TransportCapabilities`
+  (`MaxReliableBytes`, `MaxUnreliableBytes`, and whether unreliable packets are really unreliable or
+  carried reliably, as on TCP). The session logs a warning at start when a transport's
+  `MaxUnreliableBytes` is under `MAX_UNRELIABLE_BYTES`. API addition only.
+- **The written contract**, a "Writing a transport" section in `docs/transports.md`: `PeerId`
+  allocation (fresh per connection, never reused while live), event order (`Connected` before that
+  peer's packets, nothing after `Disconnected` or our own `Disconnect`), what each `Delivery` must
+  guarantee and how to degrade (`UnreliableSequenced` → `Unreliable` where ordering is free), the size
+  caps, `Poll` never blocks and starts no thread, `Close` is final, and byte counting. A worked
+  example: a decorator of about 80 lines.
+- **Conformance kit**: `include/DingoNet/Testing/TransportConformance.h`, header-only and shipped in
+  the package. The game gives it factories for a connected host and client and a pump; it runs the
+  contract checks with time-capped poll loops and returns failures as data (no test framework). The
+  checks come out of `tests/TransportTests.cpp`, which then runs the kit against TCP, UDP, loopback,
+  `Conditioner` and the example decorator; `DingoNet-SteamTests` runs it against the fake Steam.
+- **Done when**: all built-in transports and the example pass the kit on both OSes; test time grows by
+  under a second; `docs/transports.md` and `CLAUDE.md` updated; #4 closed.
+
+### Phase 2 — replication core, issue #6 (~6 h, Opus: wire design)
+
+- `Replication.h` / `Replicator` as #6 specifies: host-assigned `NetId`s, ownership with `OwnerGen`,
+  arbitration, relay with per-slot restamping into host time, reclaim on `Left`, clearing on epochs,
+  singleplayer over loopback with nothing sent.
+- Game-range message ids only; `k_ReplicationProtocol` folds into `ContentHash`. The session wire and
+  `k_SessionProtocol` stay 2.
+- **Done when**: #6's acceptance list passes, and `docs/replication.md` exists.
+
+### Phase 3 — poses, issue #7 (~3 h, Sonnet)
+
+- `Coord24`, `Quat32`, `Quat24` in `Bytes.h` and header-only `Pose.h` as #7 specifies; the existing
+  golden bytes don't change.
+- **Done when**: #7's acceptance list passes, the bandwidth test included.
+
+### Phase 4 — late join, issue #8 (~5 h, Opus: wire design)
+
+- `WorldStateBegin`/`Chunk`/`End`, `SyncState`, `Synced`/`SyncFailed` in the `Replicator`, as #8
+  specifies, inside the per-`Update` byte budget.
+- **Done when**: #8's acceptance list passes.
+
+### Phase 5 — release v0.4.0 (~2 h)
+
+- A cross-OS `NetCheck` run with replication over UDP (Windows host, Linux client).
+- An Opus review of the whole v0.4 diff before the tag, with its findings fixed.
+- `VERSION` 0.4, README, `CLAUDE.md`, `CHANGELOG.md`, As-built notes here; the owner publishes `v0.4.0`.
+
+**Estimate:** about three days of agent time, one phase per session.
+
+### The engine module (DingoEngine repo, planned there)
+
+Not part of this repo; listed so the split is visible. It vendors `vendor/DingoNet/` behind a premake
+option, so an engine build without networking links neither ENet nor sockets; adds a `NetLayer` that
+pumps the session once a frame and routes `SetLogHandler` to `DE_*_TAG`; maps `IDComponent` UUIDs to
+`NetId`s; and tests that mapping with doctest. Its plan is written against the engine roadmap's
+Modules entry once v0.4.0 is out.
 
 ## Open questions
 1. **ENet vs. GameNetworkingSockets for v0.3.** Decided 2026-10-22: ENet (see v0.3). ENet: one small

@@ -2,7 +2,7 @@
 
 ## What this project is
 
-DingoNet is a cross-platform C++20 netcode library for DingoEngine games: byte serialization, transports (TCP, loopback, a network conditioner, Steam as a source drop) and a configurable session layer (handshake, seats, ping, timeouts). It is extracted from *Headstone*'s online co-op (`Headstone/src/Net/`) and becomes an optional engine module at v1.0. The core library (`DingoNet`) is engine-free: no DingoEngine header, no glm, and it logs through a handler the game installs. A thin `DingoNet-Engine` library (a `NetLayer`, UUID-keyed scene replication) arrives in v0.4 and is the only part that links the engine. Games consume a prebuilt package, laid out like the engine's: release zips per configuration, unpacked to `vendor/DingoNet/{include, lib/<Config>, VERSION.txt}`.
+DingoNet is a cross-platform C++20 netcode library for DingoEngine games: byte serialization, transports (TCP, loopback, a network conditioner, Steam as a source drop) and a configurable session layer (handshake, seats, ping, timeouts). It is extracted from *Headstone*'s online co-op (`Headstone/src/Net/`) and becomes an optional engine module at v1.0. The core library (`DingoNet`) is engine-free: no DingoEngine header, no glm, and it logs through a handler the game installs. There is no engine-linked library: the engine's networking module (a `NetLayer`, UUID ↔ `NetId` mapping) lives in the DingoEngine repo and vendors this package like a game does. Games and the engine extend the library through its interfaces (a custom `Transport`, a `TransportDecorator` around a built-in one), never by inheriting a built-in transport. Games consume a prebuilt package, laid out like the engine's: release zips per configuration, unpacked to `vendor/DingoNet/{include, lib/<Config>, VERSION.txt}`.
 
 ## Build system
 
@@ -97,7 +97,7 @@ The core links only the OS (Winsock on Windows, libc on Linux). Steam ships as s
 - `.claude/plans/` — dated plans; a plan's "As built" notes override its design.
 - `.claude/reviews/` — dated code-review reports, findings keyed with a per-finding fix status. Netcode diffs get an Opus review before a tag.
 - `CHANGELOG.md` — released versions with dates, builds and review notes.
-- `README.md` — what it is, platforms, build commands. From v0.4 it keeps the table of DingoNet version → minimum engine version.
+- `README.md` — what it is, platforms, build commands.
 
 ## Roadmap
 
@@ -107,7 +107,7 @@ See `.claude/plans/2026-10-12-dingonet-plan.md` ("Versions").
 - **v0.1.1**: the v0.1 review fixes, wire-compatible with v0.1.0.
 - **v0.2.0 Structure**: message registry, session epochs, `Mirror.h`; reviews fixed.
 - **v0.3.0 UDP**: ENet 1.3.18 bundled, `UdpTransport` and `Delivery::UnreliableSequenced` (`docs/transports.md`), LAN discovery (`docs/discovery.md`); the Opus review (`.claude/reviews/2026-10-27-v0.3-review.md`, F1-F8) is fixed. `k_SessionProtocol` stays 2. Open Low findings 2, 5 and 6 of the phase 2 diff review are known (see the plan's As-built notes).
-- **v0.4 Engine bridge**: `DingoNet-Engine`. **v1.0 Module**: an optional DingoEngine module, listed under the engine roadmap's Modules.
+- **v0.4 Generic core**: extension points (`TransportDecorator`, `Capabilities`, the transport contract, a shipped conformance kit), then engine-free replication (#6), poses (#7) and late join (#8). **v1.0 Module**: the engine's networking module, built in the DingoEngine repo on the vendored package, listed under the engine roadmap's Modules.
 
 ## Workflow
 
