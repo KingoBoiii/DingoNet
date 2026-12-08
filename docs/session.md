@@ -9,6 +9,8 @@ The session layer (`Session.h`, `src/Session.cpp`, wire in `src/SessionMessages.
 - The typed `Send(slot, msg)` / `Broadcast(msg, exceptSlot)` use the message's declared delivery, drop a `ToHost` message sent by a host or a `ToClients` one sent by a client (error), and, with `SetRouter(MessageRouter*)` (not owned), count `Sent` only for what was handed over (one per `Broadcast` that reached a seat).
 - The session never dispatches: the game feeds `TakeMessages` to `router.Dispatch`.
 
+- `Now()` is seconds since `Start` on `SessionParams::Clock`, never going back (`Stop` and a lost session first fold the clock in, so the last value is kept); `SeatSerial(slot)` counts every time that seat is taken and is never reset (0 out of range), so a leave and a rejoin within one frame still differ. Both exist for `Replicator`, which polls the session instead of taking events.
+
 ## Handshake and seats
 
 - Slot 0 is the host; `SessionParams::MaxSlots` (1–32, clamped with a warning) sizes the seats; a client adopts a host's smaller count from the `Welcome` and turns a larger one away (`Rejected(ProtocolMismatch)`, then a `Bye`), so no event ever names a slot past the game's own arrays.
