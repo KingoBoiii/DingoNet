@@ -398,18 +398,21 @@ namespace
 		return w.Data();
 	}
 
+	Bytes WithWorldId(const Bytes& body)
+	{
+		Bytes message(body.size() + 1, WORLD_ID);
+		std::copy(body.begin(), body.end(), message.begin() + 1);
+		return message;
+	}
+
 	bool DispatchTo(Node& node, int slot, const Bytes& body)
 	{
-		Bytes message(1, WORLD_ID);
-		message.insert(message.end(), body.begin(), body.end());
-		return node.Router.Dispatch(slot, message, node.S.IsHost());
+		return node.Router.Dispatch(slot, WithWorldId(body), node.S.IsHost());
 	}
 
 	void Inject(Node& node, const Bytes& body)
 	{
-		Bytes message(1, WORLD_ID);
-		message.insert(message.end(), body.begin(), body.end());
-		node.Router.Dispatch(HOST_SLOT, message, false);
+		node.Router.Dispatch(HOST_SLOT, WithWorldId(body), false);
 		node.Drain();
 	}
 
@@ -1062,7 +1065,7 @@ TEST(LateJoinSnapshotFollowsTheWireSpec)
 	const Bytes check{ '1', '2', '3', '4', '5', '6', '7', '8', '9' };
 	CHECK(Crc32(check) == 0xCBF43926u);
 
-	const Bytes one = Entry(5, 3, 0, 2, Bytes{ 1, 2 }, Bytes{ 9 });
+	const Bytes one = Entry(5, 3, 0, 2, Bytes{ 1, 2 }, Bytes(1, 9));
 	const Bytes two = Entry(6, 4, 1, 0, Bytes{}, Bytes{});
 	Bytes all = one;
 	all.insert(all.end(), two.begin(), two.end());
@@ -1121,23 +1124,18 @@ TEST(LateJoinHostRejectsWorldStateFromClientsAndClientsRejectDone)
 	Rig rig;
 	Node& joiner = rig.Join("A");
 	CHECK(rig.RunUntil([&] { return Ready(joiner) && rig.Host->Rep.SlotSyncState(1) == SyncState::Ready; }));
-	const auto dispatch = [](Node& node, int slot, const Bytes& body)
-	{
-		Bytes message(1, WORLD_ID);
-		message.insert(message.end(), body.begin(), body.end());
-		return node.Router.Dispatch(slot, message, node.S.IsHost());
-	};
+	const auto dispatch = [](Node& node, int slot, const Bytes& body) { return DispatchTo(node, slot, body); };
 	const uint64_t before = rig.Host->Router.Stats(WORLD_ID).DroppedMalformed;
 	dispatch(*rig.Host, 1, Begin(0, 0, 0, 0, 0, {}));
 	dispatch(*rig.Host, 1, Chunk(0, Entry(1, 1, 0, 0, {}, {})));
 	dispatch(*rig.Host, 1, End(0, 0));
-	dispatch(*rig.Host, 1, Bytes{ 9 });
+	dispatch(*rig.Host, 1, Bytes(1, 9));
 	dispatch(*rig.Host, 1, Bytes{ 3, 0 });
 	CHECK(rig.Host->Router.Stats(WORLD_ID).DroppedMalformed == before + 5);
 	const uint64_t clientBefore = joiner.Router.Stats(WORLD_ID).DroppedMalformed;
-	dispatch(joiner, 0, Bytes{ 3 });
+	dispatch(joiner, 0, Bytes(1, 3));
 	CHECK(joiner.Router.Stats(WORLD_ID).DroppedMalformed == clientBefore + 1);
-	dispatch(*rig.Host, 1, Bytes{ 3 });
+	dispatch(*rig.Host, 1, Bytes(1, 3));
 	rig.Host->Drain();
 	CHECK(rig.Host->Rep.SlotSyncState(1) == SyncState::Ready);
 	CHECK(rig.Host->Count(EK::Synced) == 1);
@@ -1188,7 +1186,7 @@ TEST(LateJoinRegisterClaimsEightIdsAndTheProtocolChangesTheHash)
 	}
 	CHECK(!router.Registered(0xE8));
 	CHECK(router.NameOf(0xE7) == "WorldState");
-	CHECK(k_ReplicationProtocol == 3);
+	static_assert(k_ReplicationProtocol == 3);
 	CHECK(WithReplication(CONTENT) == 0x55297722u);
 	CHECK(WithReplication(CONTENT) != 0xD40EFC2Du);
 }
@@ -1248,12 +1246,12 @@ TEST(LateJoinADuplicateDoneAndADoneBeforeEndAreIgnored)
 	SpawnMany(rig, 40);
 	Node& joiner = rig.Join("A");
 	CHECK(rig.RunUntil([&] { return rig.Host->Rep.QueuedBytes(1) > 0; }, 1000));
-	CHECK(DispatchTo(*rig.Host, 1, Bytes{ 3 }));
+	CHECK(DispatchTo(*rig.Host, 1, Bytes(1, 3)));
 	rig.Host->Drain();
 	CHECK(rig.Host->Rep.SlotSyncState(1) == SyncState::Syncing && rig.Host->Count(EK::Synced) == 0);
 	CHECK(rig.RunUntil([&] { return Ready(joiner) && rig.Host->Rep.SlotSyncState(1) == SyncState::Ready; }));
-	CHECK(DispatchTo(*rig.Host, 1, Bytes{ 3 }));
-	CHECK(DispatchTo(*rig.Host, 1, Bytes{ 3 }));
+	CHECK(DispatchTo(*rig.Host, 1, Bytes(1, 3)));
+	CHECK(DispatchTo(*rig.Host, 1, Bytes(1, 3)));
 	rig.Run(100);
 	CHECK(rig.Host->Rep.SlotSyncState(1) == SyncState::Ready);
 	CHECK(rig.Host->Count(EK::Synced) == 1);
