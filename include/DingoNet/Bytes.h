@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DingoNet/Math.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -25,6 +27,9 @@ namespace Dingo::Net
 		void Angle16(float degrees);
 		void Angle8(float degrees);
 		void Unit8(float fraction);
+		void Coord24(float metres);
+		void Quat32(const Quat& rotation);
+		void Quat24(const Quat& rotation);
 
 		const std::vector<uint8_t>& Data() const { return m_Data; }
 		size_t Size() const { return m_Data.size(); }
@@ -55,6 +60,9 @@ namespace Dingo::Net
 		float Angle16() { return U16() * (360.0f / 65536.0f); }
 		float Angle8() { return U8() * (360.0f / 256.0f); }
 		float Unit8() { return U8() / 255.0f; }
+		float Coord24();
+		Quat Quat32();
+		Quat Quat24();
 
 		bool Ok() const { return !m_Failed; }
 		size_t Remaining() const { return m_Data.size() - m_Position; }

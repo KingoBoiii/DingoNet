@@ -44,11 +44,13 @@ namespace
 			if (IsUnreliable(delivery))
 			{
 				Sizes.push_back(data.size());
+				Packets.emplace_back(data.begin(), data.end());
 			}
 			TransportDecorator::Send(to, data, delivery);
 		}
 
 		std::vector<size_t> Sizes;
+		std::vector<std::vector<uint8_t>> Packets;
 	};
 
 	struct Node
@@ -235,20 +237,32 @@ namespace
 		uint32_t m_Seed = 0;
 	};
 
-	Bytes Batch(uint32_t ms, const std::vector<std::tuple<NetId, uint8_t, Bytes>>& entries, size_t trailing = 0)
+	using TestEntry = std::tuple<NetId, uint8_t, Bytes>;
+
+	struct TestGroup
+	{
+		uint32_t Ms = 0;
+		std::vector<TestEntry> Entries;
+	};
+
+	Bytes TrackPacket(const std::vector<TestGroup>& groups, size_t trailing = 0)
 	{
 		ByteWriter w;
 		w.U8(TRACK_ID);
-		w.U32(ms);
-		w.U8(static_cast<uint8_t>(entries.size()));
-		for (const auto& [id, gen, data] : entries)
+		w.U8(static_cast<uint8_t>(groups.size()));
+		for (const TestGroup& group : groups)
 		{
-			w.U16(id);
-			w.U8(gen);
-			w.U8(static_cast<uint8_t>(data.size()));
-			for (const uint8_t b : data)
+			w.U32(group.Ms);
+			w.U8(static_cast<uint8_t>(group.Entries.size()));
+			for (const auto& [id, gen, data] : group.Entries)
 			{
-				w.U8(b);
+				w.U16(id);
+				w.U8(gen);
+				w.U8(static_cast<uint8_t>(data.size()));
+				for (const uint8_t b : data)
+				{
+					w.U8(b);
+				}
 			}
 		}
 		for (size_t i = 0; i < trailing; i++)
@@ -256,6 +270,11 @@ namespace
 			w.U8(0);
 		}
 		return w.Data();
+	}
+
+	Bytes Batch(uint32_t ms, const std::vector<TestEntry>& entries, size_t trailing = 0)
+	{
+		return TrackPacket({ { ms, entries } }, trailing);
 	}
 
 	Bytes SeqData(uint32_t value)
@@ -520,7 +539,7 @@ TEST(ReplicationHostDropsAndCountsEntriesItShouldNotApply)
 	JoinAll(rig, 2);
 	const NetId hosts = rig.Host->Rep.Spawn(2);
 	rig.Run(100);
-	const Bytes one{ 9 };
+	const Bytes one(1, 9);
 	const Bytes notOwner = Batch(100, { { hosts, 0, one } });
 	rig.Client(0).S.Broadcast(notOwner, Delivery::Unreliable);
 	rig.Run(30);
@@ -539,7 +558,7 @@ TEST(ReplicationMalformedTrackBatchesAreCountedByTheRouter)
 	JoinAll(rig, 1);
 	const NetId id = rig.Host->Rep.Spawn(1, 1);
 	rig.Run(100);
-	rig.Client(0).S.Broadcast(Batch(100, { { id, 0, Bytes{ 1 } } }, 1), Delivery::Unreliable);
+	rig.Client(0).S.Broadcast(Batch(100, { { id, 0, Bytes(1, 1) } }, 1), Delivery::Unreliable);
 	Bytes truncated = Batch(100, { { id, 0, Bytes{ 1, 2, 3 } } });
 	truncated.pop_back();
 	rig.Client(0).S.Broadcast(truncated, Delivery::Unreliable);
@@ -788,7 +807,7 @@ TEST(ReplicationSingleplayerHostOwnsEverythingAndSendsNothing)
 	LoopbackTransport* transport = listen.get();
 	session.StartHost(std::move(listen), "Solo");
 
-	const NetId id = rep.Spawn(4, HOST_SLOT, Bytes{ 1 });
+	const NetId id = rep.Spawn(4, HOST_SLOT, Bytes(1, 1));
 	CHECK(id != NO_NET_ID && rep.Owns(id) && !rep.ShouldApply(id));
 	rep.RequestOwnership(id);
 	rep.ReleaseOwnership(id);
@@ -828,7 +847,7 @@ TEST(ReplicationTrackBatchesFillAPacketExactlyAndSplitOneByteOver)
 			const size_t limit = client.S.MaxUnreliablePayload();
 			const size_t stamp = epochs ? EPOCH_STAMP_BYTES : 0;
 			CHECK(limit == MAX_UNRELIABLE_BYTES - stamp);
-			const size_t lastLength = limit - 6 - 4 * 254 - 4 + extra;
+			const size_t lastLength = limit - 7 - 4 * 254 - 4 + extra;
 			const Bytes big(250, 7);
 			const Bytes last(lastLength, 8);
 			Entries entries;
@@ -871,15 +890,15 @@ TEST(ReplicationTrackBatchesFillAPacketExactlyAndSplitOneByteOver)
 	}
 }
 
-TEST(ReplicationHostRelaysEachSourceInItsOwnBatchWithoutEchoingBack)
+TEST(ReplicationHostRelaysEachSourceInOnePacketPerRecipientWithoutEchoingBack)
 {
 	Rig rig;
 	JoinAll(rig, 3);
 	const NetId a = rig.Host->Rep.Spawn(1, 1);
 	const NetId b = rig.Host->Rep.Spawn(1, 2);
 	rig.Run(100);
-	const Bytes da{ 1 };
-	const Bytes db{ 2 };
+	const Bytes da(1, 1);
+	const Bytes db(1, 2);
 	Entries ea{ { a, da } };
 	Entries eb{ { b, db } };
 	rig.Client(0).Rep.SendTracks(rig.Client(0).S.Now(), ea);
@@ -889,7 +908,185 @@ TEST(ReplicationHostRelaysEachSourceInItsOwnBatchWithoutEchoingBack)
 	CHECK(rig.Client(0).Tracks.size() == 1 && rig.Client(0).Tracks[0].Id == b);
 	CHECK(rig.Client(1).Tracks.size() == 1 && rig.Client(1).Tracks[0].Id == a);
 	CHECK(rig.Client(2).Tracks.size() == 2);
-	CHECK(rig.Host->Router.Stats(TRACK_ID).Sent == 2);
+	CHECK(rig.Host->Router.Stats(TRACK_ID).Sent == 3);
+}
+
+TEST(ReplicationFourPeersExchangeOnePacketPerRecipientPerRound)
+{
+	Rig rig;
+	JoinAll(rig, 3);
+	std::vector<NetId> ids;
+	ids.push_back(rig.Host->Rep.Spawn(1));
+	for (int slot = 1; slot <= 3; slot++)
+	{
+		ids.push_back(rig.Host->Rep.Spawn(1, slot));
+	}
+	rig.Run(100);
+	const Bytes data(1, 7);
+	const auto round = [&]
+	{
+		rig.Host->Rep.SendTracks(rig.Host->S.Now(), Entries{ { ids[0], data } });
+		for (size_t i = 0; i < 3; i++)
+		{
+			Node& client = rig.Client(i);
+			client.Rep.SendTracks(client.S.Now(), Entries{ { ids[i + 1], data } });
+		}
+		rig.Step();
+	};
+	round();
+	rig.Host->Clear();
+	for (size_t i = 0; i < 3; i++)
+	{
+		rig.Client(i).Clear();
+	}
+	const uint64_t hostIn = rig.Host->Router.Stats(TRACK_ID).Received;
+	const uint64_t hostOut = rig.Host->Router.Stats(TRACK_ID).Sent;
+	std::vector<uint64_t> clientIn;
+	std::vector<uint64_t> clientBytes;
+	for (size_t i = 0; i < 3; i++)
+	{
+		clientIn.push_back(rig.Client(i).Router.Stats(TRACK_ID).Received);
+		clientBytes.push_back(rig.Client(i).Router.Stats(TRACK_ID).BytesIn);
+	}
+	constexpr uint64_t rounds = 5;
+	constexpr uint64_t packetBytes = 2 + 3 * (5 + 4 + 1);
+	for (uint64_t r = 0; r < rounds; r++)
+	{
+		round();
+	}
+	CHECK(rig.Host->Router.Stats(TRACK_ID).Received - hostIn == 3 * rounds);
+	CHECK(rig.Host->Router.Stats(TRACK_ID).Sent - hostOut == 3 * rounds);
+	for (size_t i = 0; i < 3; i++)
+	{
+		const Node& client = rig.Client(i);
+		CHECK(client.Router.Stats(TRACK_ID).Received - clientIn[i] == rounds);
+		CHECK(client.Router.Stats(TRACK_ID).BytesIn - clientBytes[i] == rounds * packetBytes);
+		CHECK(client.Router.Stats(TRACK_ID).DroppedMalformed == 0);
+	}
+	CHECK(rig.Host->Tracks.size() == 3 * rounds);
+	CHECK(rig.Client(0).Tracks.size() == 3 * rounds);
+}
+
+TEST(ReplicationAGroupSplitAcrossTwoPacketsKeepsItsTimeOnBothHalves)
+{
+	LogCapture log;
+	Rig rig;
+	rig.Join("A", true);
+	JoinAll(rig, 1);
+	std::vector<NetId> ids;
+	for (int i = 0; i < 5; i++)
+	{
+		ids.push_back(rig.Host->Rep.Spawn(1, 1));
+	}
+	rig.Run(100);
+	Node& client = rig.Client(0);
+	Node& watcher = rig.Client(1);
+	const Bytes big(250, 7);
+	Entries entries;
+	for (const NetId id : ids)
+	{
+		entries.emplace_back(id, big);
+	}
+	client.TapPtr->Packets.clear();
+	client.Rep.SendTracks(1.234, entries);
+	rig.Run(100);
+
+	std::vector<Bytes> packets;
+	for (const Bytes& packet : client.TapPtr->Packets)
+	{
+		if (packet.size() >= 12)
+		{
+			packets.push_back(packet);
+		}
+	}
+	CHECK(packets.size() == 2);
+	if (packets.size() == 2)
+	{
+		for (const Bytes& packet : packets)
+		{
+			ByteReader r(packet);
+			r.U8();
+			CHECK(r.U8() == 1);
+			CHECK(r.U32() == 1234);
+		}
+		CHECK(packets[0].size() == 2 + 5 + 4 * 254 && packets[1].size() == 2 + 5 + 254);
+	}
+	CHECK(rig.Host->Tracks.size() == 5 && watcher.Tracks.size() == 5);
+	for (const TrackEntry& t : rig.Host->Tracks)
+	{
+		CHECK(t.Time == rig.Host->Tracks[0].Time);
+	}
+	for (const TrackEntry& t : watcher.Tracks)
+	{
+		CHECK(t.Time == rig.Host->Tracks[0].Time);
+	}
+	CHECK(log.Errors() == 0);
+}
+
+TEST(ReplicationMalformedTrackBatchBodiesApplyNothing)
+{
+	Rig rig;
+	JoinAll(rig, 2);
+	const NetId id = rig.Host->Rep.Spawn(1, 1);
+	rig.Run(100);
+	Node& host = *rig.Host;
+	const Bytes one(1, 1);
+	Bytes secondShort = TrackPacket({ { 100, { { id, 0, one } } }, { 120, { { id, 0, one } } } });
+	secondShort.pop_back();
+	const Bytes noGroups{ TRACK_ID, 0 };
+	Bytes emptyGroup = TrackPacket({ { 100, {} } });
+	Bytes missingGroup = TrackPacket({ { 100, { { id, 0, one } } } });
+	missingGroup[1] = 2;
+	Bytes goodThenEmpty = TrackPacket({ { 100, { { id, 0, one } } }, { 120, {} } });
+	const std::vector<Bytes> bad{ noGroups, emptyGroup, Batch(100, { { id, 0, one } }, 1), secondShort, missingGroup, goodThenEmpty, Bytes(1, TRACK_ID) };
+	for (const Bytes& packet : bad)
+	{
+		const uint64_t before = host.Router.Stats(TRACK_ID).DroppedMalformed;
+		CHECK(!host.Router.Dispatch(1, packet, true));
+		CHECK(host.Router.Stats(TRACK_ID).DroppedMalformed == before + 1);
+	}
+	host.Drain();
+	CHECK(host.Tracks.empty());
+	rig.Run(50);
+	CHECK(host.Tracks.empty() && rig.Client(1).Tracks.empty());
+	CHECK(host.Router.Stats(TRACK_ID).Sent == 0);
+	CHECK(host.Rep.DroppedNotOwner() == 0 && host.Rep.DroppedStaleOwner() == 0 && host.Rep.DroppedUnknown() == 0);
+	const Bytes good = Batch(100, { { id, 0, one } });
+	CHECK(host.Router.Dispatch(1, good, true));
+	CHECK(host.Rep.TakeTracks().size() == 1);
+}
+
+TEST(ReplicationHostRestampsEachGroupOfAPacketOnItsOwn)
+{
+	Rig rig;
+	JoinAll(rig, 2);
+	const NetId a = rig.Host->Rep.Spawn(1, 1);
+	const NetId b = rig.Host->Rep.Spawn(1, 1);
+	rig.Run(100);
+	rig.Host->Clear();
+	rig.Client(1).Clear();
+	Node& client = rig.Client(0);
+	const uint32_t now = static_cast<uint32_t>(client.S.Now() * 1000.0);
+	const Bytes one(1, 1);
+	const Bytes two(1, 2);
+	const uint64_t before = rig.Client(1).Router.Stats(TRACK_ID).Received;
+	client.S.Broadcast(TrackPacket({ { now, { { a, 0, one } } }, { now + 100, { { b, 0, two } } } }), Delivery::Unreliable);
+	rig.Run(50);
+
+	CHECK(rig.Host->Tracks.size() == 2);
+	CHECK(rig.Client(1).Tracks.size() == 2);
+	CHECK(rig.Client(1).Router.Stats(TRACK_ID).Received - before == 1);
+	if (rig.Host->Tracks.size() == 2 && rig.Client(1).Tracks.size() == 2)
+	{
+		const double gap = (rig.Host->Tracks[1].Time - rig.Host->Tracks[0].Time) * 1000.0;
+		CHECK(gap > 95.0 && gap < 105.0);
+		for (size_t i = 0; i < 2; i++)
+		{
+			CHECK(rig.Client(1).Tracks[i].Time == rig.Host->Tracks[i].Time);
+			CHECK(rig.Client(1).Tracks[i].Id == rig.Host->Tracks[i].Id);
+		}
+		CHECK(rig.Client(1).Tracks[0].Data == one && rig.Client(1).Tracks[1].Data == two);
+	}
 }
 
 TEST(ReplicationRegisterFailsOnAnIdClashOrNoRoomForEightIds)
@@ -1058,7 +1255,7 @@ TEST(ReplicationHostDropsReorderedBatchesAndWildTimestamps)
 	rig.Run(100);
 	Node& client = rig.Client(0);
 	const uint32_t now = static_cast<uint32_t>(client.S.Now() * 1000.0);
-	const Bytes one{ 1 };
+	const Bytes one(1, 1);
 	const auto send = [&](uint32_t ms)
 	{
 		client.S.Broadcast(Batch(ms, { { id, 0, one } }), Delivery::Unreliable);
@@ -1075,6 +1272,63 @@ TEST(ReplicationHostDropsReorderedBatchesAndWildTimestamps)
 	CHECK(rig.Host->Tracks[1].Time * 1000.0 < static_cast<double>(now) + 2000.0);
 }
 
+TEST(ReplicationOnePacketOfFarOffGroupsCountsOnceTowardTheClockReset)
+{
+	Rig rig;
+	JoinAll(rig, 1);
+	const NetId id = rig.Host->Rep.Spawn(1, 1);
+	rig.Run(100);
+	Node& client = rig.Client(0);
+	const uint32_t now = static_cast<uint32_t>(client.S.Now() * 1000.0);
+	const Bytes one(1, 1);
+	client.S.Broadcast(Batch(now + 10, { { id, 0, one } }), Delivery::Unreliable);
+	rig.Run(20);
+	CHECK(rig.Host->Tracks.size() == 1);
+
+	std::vector<TestGroup> hostile;
+	for (uint32_t i = 0; i < 40; i++)
+	{
+		hostile.push_back({ now + 20000 + i, { { id, 0, one } } });
+	}
+	client.S.Broadcast(TrackPacket(hostile), Delivery::Unreliable);
+	rig.Run(20);
+	CHECK(rig.Host->Rep.DroppedTimestamps() == 40 && rig.Host->Tracks.size() == 1);
+
+	client.S.Broadcast(Batch(now + 20100, { { id, 0, one } }), Delivery::Unreliable);
+	rig.Run(20);
+	CHECK(rig.Host->Rep.DroppedTimestamps() == 41 && rig.Host->Tracks.size() == 1);
+
+	client.S.Broadcast(Batch(now + 70, { { id, 0, one } }), Delivery::Unreliable);
+	rig.Run(20);
+	CHECK(rig.Host->Tracks.size() == 2);
+	CHECK(rig.Host->Tracks[1].Time >= rig.Host->Tracks[0].Time);
+	CHECK(rig.Host->Tracks[1].Time * 1000.0 < static_cast<double>(now) + 2000.0);
+
+	client.S.Broadcast(TrackPacket({ { now + 20000, { { id, 0, one } } }, { now + 90, { { id, 0, one } } }, { now + 110, { { id, 0, one } } } }), Delivery::Unreliable);
+	rig.Run(20);
+	CHECK(rig.Host->Tracks.size() == 4);
+}
+
+TEST(ReplicationQueuedOutgoingGroupsAreCappedAtSixtyFour)
+{
+	LogCapture log;
+	Rig rig;
+	JoinAll(rig, 1);
+	const NetId id = rig.Host->Rep.Spawn(1, 1);
+	rig.Run(100);
+	Node& client = rig.Client(0);
+	const Bytes one(1, 1);
+	const Entries entries{ { id, one } };
+	const double start = client.S.Now();
+	for (int i = 0; i < 70; i++)
+	{
+		client.Rep.SendTracks(start + i * 0.001, entries);
+	}
+	CHECK(client.Rep.OutgoingOverflowed() == 6);
+	rig.Run(100);
+	CHECK(rig.Host->Tracks.size() == 64);
+}
+
 TEST(ReplicationQueuedTracksAreCappedWhenNobodyTakesThem)
 {
 	Rig rig;
@@ -1083,7 +1337,7 @@ TEST(ReplicationQueuedTracksAreCappedWhenNobodyTakesThem)
 	rig.Run(100);
 	Node& client = rig.Client(0);
 	const uint32_t now = static_cast<uint32_t>(client.S.Now() * 1000.0);
-	std::vector<std::tuple<NetId, uint8_t, Bytes>> entries(200, { id, 0, Bytes{ 1 } });
+	std::vector<std::tuple<NetId, uint8_t, Bytes>> entries(200, { id, 0, Bytes(1, 1) });
 	for (uint32_t i = 0; i < 25; i++)
 	{
 		client.S.Broadcast(Batch(now + i, entries), Delivery::Unreliable);
@@ -1104,7 +1358,7 @@ TEST(ReplicationClientTrackTimeSurvivesTheU32Wrap)
 	JoinAll(rig, 1);
 	const NetId id = rig.Host->Rep.Spawn(1);
 	rig.Run(100);
-	const Bytes one{ 1 };
+	const Bytes one(1, 1);
 	rig.Host->S.Broadcast(Batch(4294967200u, { { id, 0, one } }), Delivery::Unreliable);
 	rig.Host->S.Broadcast(Batch(100u, { { id, 0, one } }), Delivery::Unreliable);
 	rig.Run(50);
