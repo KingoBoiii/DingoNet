@@ -768,7 +768,7 @@ TEST(ReplicationReclaimsEvenWhenTheSeatIsTakenAgainBeforeTheReplicatorLooks)
 	CHECK(rig.Host->Count(EK::Reclaimed, id) == 1);
 	rig.Run(200);
 	CHECK(joiner.Count(EK::OwnerChanged) == 0);
-	CHECK(joiner.Rep.OwnerOf(id) == -1);
+	CHECK(joiner.Rep.OwnerOf(id) == HOST_SLOT);
 }
 
 TEST(ReplicationBeginEpochClearsIdsAndOwnershipOnHostAndClients)
@@ -1098,11 +1098,11 @@ TEST(ReplicationRegisterFailsOnAnIdClashOrNoRoomForEightIds)
 		Replicator first(session);
 		Replicator second(session);
 		CHECK(first.Register(router));
-		for (uint8_t id = 0xE0; id <= 0xE6; id++)
+		for (uint8_t id = 0xE0; id <= 0xE7; id++)
 		{
 			CHECK(router.Registered(id));
 		}
-		CHECK(!router.Registered(0xE7));
+		CHECK(!router.Registered(0xE8));
 		CHECK(!second.Register(router));
 	}
 	{
@@ -1111,7 +1111,7 @@ TEST(ReplicationRegisterFailsOnAnIdClashOrNoRoomForEightIds)
 		Session session;
 		Replicator rep(session);
 		CHECK(!rep.Register(router));
-		CHECK(!router.Registered(0xE0) && !router.Registered(0xE6));
+		CHECK(!router.Registered(0xE0) && !router.Registered(0xE7));
 	}
 	{
 		ReplicationParams rp;
@@ -1124,7 +1124,7 @@ TEST(ReplicationRegisterFailsOnAnIdClashOrNoRoomForEightIds)
 		MessageRouter router2;
 		Replicator ok(session, rp);
 		CHECK(ok.Register(router2));
-		CHECK(router2.Registered(0xEE) && !router2.Registered(0xEF));
+		CHECK(router2.Registered(0xEF) && !router2.Registered(0xF0));
 	}
 	CHECK(log.Errors() == 3);
 }
