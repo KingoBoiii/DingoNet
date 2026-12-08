@@ -97,6 +97,7 @@ build), `Net/Mirror.*` until v0.2 makes it generic.
 | v0.2 Structure | Message registry (replaces the dispatch `switch`), session epoch, generic `Mirror<T>` interpolation | Headstone dispatches through the registry, has no hand-written stale-packet guards, and builds its mirror on the toolkit |
 | v0.3 UDP | `UdpTransport` on ENet, LAN discovery (`LanHost`, `LanBrowser`) | A Windows host and a Linux client find each other on a LAN and play over UDP without Steam |
 | v0.4 Generic core | Extension points (`TransportDecorator`, `Capabilities`, a written transport contract, a shipped conformance kit), engine-free replication (#6), poses (#7), late join (#8) | A transport written outside the library passes the conformance kit; four clients replicate owner-authoritative objects and late-join over UDP at 10 % loss in the tests; Windows and Linux |
+| v0.5 Steam sockets | `SteamSocketsTransport` over `ISteamNetworkingSockets` (#5): lanes, a sequenced `UnreliableSequenced`, admission by connection, a UDP fallback; plan: `2026-12-08-steam-sockets-plan.md` | #5's acceptance list passes; a Windows host and a Linux client play through Steam's relay |
 | v1.0 Module | The engine's networking module, in the DingoEngine repo: vendors the package, adds a `NetLayer` and maps `IDComponent` UUIDs (`Scene::GetEntityByUUID`, `Scene.h:208`) to `NetId`s; 2–4 player co-op retrofitted onto a second example (the roadmap showcase) | Listed under the engine roadmap's Modules; the API has survived two games |
 
 ## v0.1 — Extract
