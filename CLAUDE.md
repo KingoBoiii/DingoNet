@@ -110,6 +110,7 @@ See `.claude/plans/2026-10-12-dingonet-plan.md` ("Versions").
 - **v0.2.0 Structure**: message registry, session epochs, `Mirror.h`; reviews fixed.
 - **v0.3.0 UDP**: ENet 1.3.18 bundled, `UdpTransport` and `Delivery::UnreliableSequenced` (`docs/transports.md`), LAN discovery (`docs/discovery.md`); the Opus review (`.claude/reviews/2026-10-27-v0.3-review.md`, F1-F8) is fixed. `k_SessionProtocol` stays 2. Open Low findings 2, 5 and 6 of the phase 2 diff review are known (see the plan's As-built notes).
 - **v0.4.0 Generic core**: extension points (`TransportDecorator`, `Capabilities`, the transport contract, a shipped conformance kit), engine-free replication (#6), poses (#7) and late join (#8); `k_ReplicationProtocol` 3, `k_SessionProtocol` stays 2. The Opus review (`.claude/reviews/2026-12-08-v0.4-review.md`, F1-F5, R1-R3) is fixed.
+- **v0.5.0 Steam sockets**: `SteamSocketsTransport` over `ISteamNetworkingSockets` (#5) and `OnlineTransport` (Steam with UDP fallback) in the `steam/` source drop, tested on a fake Steam (61 Steam tests); `k_SessionProtocol` stays 2, `k_ReplicationProtocol` stays 3. The Opus review (`.claude/reviews/2026-12-08-v0.5-review.md`, F1-F4, N1-N5) and the review of its fixes are fixed.
 - **v1.0 Module**: the engine's networking module, built in the DingoEngine repo on the vendored package, listed under the engine roadmap's Modules.
 
 ## Workflow

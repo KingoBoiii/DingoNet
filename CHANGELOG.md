@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.0
+
+- Phase 1 fakes: a fake Steam networking sockets (`tests/steam/FakeSteamSockets.{h,cpp}`: listen sockets, the connection state machine, poll groups, lanes, queued status callbacks, unreliable reorder and drop knobs) and a shared callback stub.
+- Phase 2 `SteamSocketsTransport` (#5, `steam/` source drop): a connection-oriented `Transport` over `ISteamNetworkingSockets`, with a lane per delivery (`UnreliableSequenced` is really sequenced, `SequencedIsOrdered` true). A rejoin is a new connection, so #3's ignore window and hold are not needed. `SteamSocketsParams` includes `Clock` (null = `steady_clock`) and `SendBufferBytes` (default 4 MB). Details: `docs/steam.md`.
+- Phase 3 sessions over the transport: rejoin, and loss/latency runs (reordering, 10 % unreliable loss, `Conditioner`) on a fake clock.
+- Phase 4 `OnlineTransport` (`HostOnline`/`JoinOnline`): a `SteamSocketsTransport` while Steam is up, else a `UdpTransport` (also when Steam is up but `Listen`/`Connect` returns null). `SteamTransport` stays unchanged.
+- The Opus pre-tag review (`.claude/reviews/2026-12-08-v0.5-review.md`, F1 High, F2-F4 Low, N1-N5) is fixed; the Sonnet review of the fixes (a double `CloseConnection`, the remote reading `Closed` instead of `Error`, weak tests) is fixed too.
+- Source drop only: the core library and its API are unchanged. The session wire is unchanged (`k_SessionProtocol` stays 2, `k_ReplicationProtocol` stays 3); both ends must take the same transport. 290 core tests and 61 Steam tests (`--steam-sdk`, on a fake Steam) on Windows and Linux in Debug, Release and Distribution, plus the default build.
+- Released `v0.5.0`, build 99, 2026-12-08.
+
 ## v0.4.0
 
 - Phase 1 extension points: `TransportDecorator`, `Transport::Capabilities()`, `Transport::SetSessionStartTest`, the transport contract (`docs/transports.md`) and a shipped conformance kit, `<DingoNet/Testing/TransportConformance.h>`, run against every built-in transport. `SteamTransport` is `final`; a game wraps a transport instead of inheriting one.
