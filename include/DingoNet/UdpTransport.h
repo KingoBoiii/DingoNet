@@ -67,6 +67,7 @@ namespace Dingo::Net
 		// Disconnects everyone, services for at most 0.25 s so those messages leave, then the transport is inert.
 		void Close() override;
 		std::string Describe() const override { return m_Describe; }
+		TransportCapabilities Capabilities() const override;
 
 		// The bound port for a host, the remote port for a client.
 		uint16_t GetPort() const { return m_Port; }

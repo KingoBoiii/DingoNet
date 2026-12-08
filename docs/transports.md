@@ -1,10 +1,10 @@
 # Transports
 
-The `Transport` interface (`Transport.h`), `TcpTransport`, `UdpTransport`, `LoopbackTransport` and `Conditioner`.
+The `Transport` interface (`Transport.h`), `TcpTransport`, `UdpTransport`, `LoopbackTransport`, `Conditioner`, `TransportDecorator` and the contract for writing a transport.
 
 ## Interface
 
-- `Send(PeerId, std::span<const uint8_t>, Delivery)`, `Poll(packets, events)` once a frame (flushes, then appends arrivals and `PeerEvent`s), `Disconnect`, `Close`, `Describe`, public `BytesIn`/`BytesOut`.
+- `Send(PeerId, std::span<const uint8_t>, Delivery)`, `Poll(packets, events)` once a frame (flushes, then appends arrivals and `PeerEvent`s), `Disconnect`, `Close`, `Describe`, `Capabilities`, `SetSessionStartTest`, public `BytesIn`/`BytesOut`.
 - A disconnect is a `DisconnectReason` (`Closed`, `TimedOut`, `Refused`, `Reset`, `ConnectFailed`, `Error`) plus a `Detail` string for logs only; a peer we `Disconnect` raises no event on our side, and what we sent before it still arrives.
 
 ## TcpTransport
@@ -32,6 +32,7 @@ The `Transport` interface (`Transport.h`), `TcpTransport`, `UdpTransport`, `Loop
 
 ## Conditioner
 
+- A `TransportDecorator` (`final`); `GetInner()` is `Inner()`. Its `Capabilities` are the inner's with `UnreliableMayDrop = true`, since `Configure` can add loss at any time. Its counters mirror the inner's.
 - `Conditioner(std::unique_ptr<Transport>, ConditionerParams)` wraps any transport: lag, jitter (reliable packets never overtake each other), loss of unreliable ones only (both kinds), its own `mt19937` seeded by `Seed` (99), and an optional `Clock` hook (tests and a game's net clock).
 - `Disconnect`/`Close` send what it holds first, and what it holds for a peer the inner transport reports lost is dropped (SteamIDs come back); `Dropped` counts losses, and an `UnreliableSequenced` packet jitter would release after a newer one to the same peer is dropped and counted too.
 
@@ -54,3 +55,30 @@ The `Transport` interface (`Transport.h`), `TcpTransport`, `UdpTransport`, `Loop
 - A host that is full never answers (the client gets `ConnectFailed`); a session host trims unseated connections to 16, so a test joins its 31 clients one by one.
 - ENet raises the Windows timer resolution (`timeBeginPeriod`) while a transport is open. On Linux ENet reads the wall clock (`gettimeofday`), so a jumping clock (WSL2) can fire its timeouts early.
 - `src/Internal/UdpTestAccess.h` (tests only) drops a seeded share of the datagrams a transport receives through ENet's `intercept` callback: a `Conditioner` cannot lose a reliable packet, this loses the datagrams under it. The same hook fails the next n receives (`FailIncomingDatagrams`); `BreakSocket` closes ENet's socket under a transport; `IsOpen`, `PendingPeers` and `QueuedBytes` read its state; `Open(..., channels, ...)` makes a transport with fewer ENet channels, as a foreign end would.
+
+## Capabilities
+
+- `Capabilities()` returns `TransportCapabilities`: `MaxReliableBytes`, `MaxUnreliableBytes`, `UnreliableMayDrop`, `SequencedIsOrdered`. The default is 64 KB, `MAX_UNRELIABLE_BYTES`, true, true.
+- TCP: the frame limit for reliable, `min(frame limit, MAX_UNRELIABLE_BYTES)` for unreliable, `UnreliableMayDrop` false. UDP: `UdpParams::MaxReliableBytes`, `MAX_UNRELIABLE_BYTES`. Loopback: unlimited reliable, `MAX_UNRELIABLE_BYTES`, never drops. Steam: 512 KB (`k_cbMaxSteamNetworkingSocketsMessageSizeSend`), `MAX_UNRELIABLE_BYTES`, `SequencedIsOrdered` false.
+- `Session::Start` logs one warning with `Describe()` when `MaxUnreliableBytes` is under `MAX_UNRELIABLE_BYTES`.
+
+## TransportDecorator
+
+- `TransportDecorator(std::unique_ptr<Transport> inner)` forwards `Disconnect`, `Close`, `Describe`, `Capabilities` and `SetSessionStartTest`, and `Send`/`Poll` too; `Inner()` reaches the wrapped transport. It is not copyable.
+- Its own `BytesIn`/`BytesOut` count what crosses its boundary: the default `Send` adds the size it was given, the default `Poll` the size of each packet it appended. The inner transport keeps its own counters.
+- A decorator that derives from `Transport` directly must forward `SetSessionStartTest` to the transport it wraps, or the Steam rejoin breaks silently.
+- A decorator that changes the bytes (compression, encryption) must wrap the `SessionStartTest` it is given so the test sees what the session sent.
+
+## Writing a transport
+
+Extend by composition: write a `Transport`, or a `TransportDecorator` around a built-in one. Every built-in is `final`; never inherit one. `tests/ExampleDecorator.h` is a worked example (a metrics decorator, overriding only `Send` and `Poll`).
+
+- **PeerId**: a fresh id per connection, never reused while the connection is live (a SteamID may come back after its `Disconnected`).
+- **Events**: `Connected` comes before that peer's packets. Nothing follows `Disconnected`, nor our own `Disconnect(peer)`, which raises no event. A packet sent before `Disconnect` still arrives.
+- **Delivery**: `Reliable` is lossless and ordered per peer. `Unreliable` may be lost or reordered. `UnreliableSequenced` is never delivered after a newer one from the same peer; where ordering comes free (TCP, loopback) it may go out as `Unreliable`. A transport that cannot order it reports `SequencedIsOrdered = false` (Steam does).
+- **Sizes**: refuse and log a packet over its caps instead of truncating, and report them in `Capabilities()`. Unreliable packets never exceed `MAX_UNRELIABLE_BYTES`.
+- **Poll** never blocks and starts no thread. **Close** is final: afterwards `Send`, `Poll` and `Disconnect` do nothing.
+- **Bytes**: count what `Send` put on the wire into `BytesOut` and what `Poll` delivered into `BytesIn`. A `TransportDecorator` counts what was handed to its `Send` even if the inner transport refuses it; `Conditioner` instead mirrors the inner counters, so its `BytesOut` lags by what it still holds.
+- **Session start**: `SetSessionStartTest(test)` hands the transport the session's test for "this packet opens a new session" (`Session::StartsSession`, a `Hello`). A transport that must tell a new session from a departed one's tail uses it (Steam); others ignore it. Without a test, nothing counts as a session start.
+- **Conformance kit**: `include/DingoNet/Testing/TransportConformance.h` (header-only, shipped in the package) runs these rules against your transport: `Testing::RunTransportConformance(factory, options)` takes a factory that makes a fresh `ConformanceRig` (a host and a client pointed at it, not yet connected) and returns a `ConformanceResult` of `Failures` and `Skipped` as data, with no framework, exceptions or output. It checks Connected order (one per end, non-zero ids, no repeats within a rig), the caps, refusal of an oversize unreliable packet, reliable order and size, both unreliable kinds up to `MaxUnreliableBytes`, `UnreliableSequenced` order (skipped when `SequencedIsOrdered` is false), `Disconnect`, `Close` and the byte counters, each poll loop capped at `ConformanceOptions::TimeCap` (2 s). `HostConnectsOnFirstPacket` and `DisconnectNotifiesPeer = false` cover Steam's lazy host connect and silent `Disconnect`. `tests/TransportTests.cpp` runs it against TCP, UDP, loopback, `Conditioner` and the example decorator; `DingoNet-SteamTests` against the fake Steam.
+- **Opaque bytes**: a transport never parses game messages; it adds only its own framing.

@@ -1,9 +1,11 @@
 #pragma once
 
 #include <DingoNet/Log.h>
+#include <DingoNet/Testing/TransportConformance.h>
 #include <DingoNet/Transport.h>
 
 #include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <initializer_list>
 #include <string>
@@ -82,6 +84,15 @@ namespace TransportTest
 	inline std::vector<uint8_t> Text(std::string_view text)
 	{
 		return std::vector<uint8_t>(text.begin(), text.end());
+	}
+
+	inline bool Conforms(const Dingo::Net::Testing::ConformanceResult& result)
+	{
+		for (const auto& failure : result.Failures)
+		{
+			std::fprintf(stderr, "conformance [%s]: %s\n", failure.Check.c_str(), failure.Message.c_str());
+		}
+		return result.Passed();
 	}
 
 	// Counts error lines while alive; the default handler comes back when it goes.

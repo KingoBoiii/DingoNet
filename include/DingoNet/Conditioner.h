@@ -31,7 +31,7 @@ namespace Dingo::Net
 	// Fake network weather on everything sent through the wrapped transport. Its random stream is its
 	// own, so it never shifts a game's randomness. Jitter never releases an UnreliableSequenced packet after
 	// a newer one to the same peer: it is dropped and counted in Dropped.
-	class Conditioner final : public Transport
+	class Conditioner final : public TransportDecorator
 	{
 	public:
 		explicit Conditioner(std::unique_ptr<Transport> inner, ConditionerParams params = {});
@@ -49,8 +49,9 @@ namespace Dingo::Net
 		void Disconnect(PeerId peer) override;
 		void Close() override;
 		std::string Describe() const override;
+		TransportCapabilities Capabilities() const override;
 
-		Transport& GetInner() { return *m_Inner; }
+		Transport& GetInner() { return Inner(); }
 		size_t GetQueuedCount() const { return m_Queue.size(); }
 
 		uint64_t Dropped = 0;
@@ -74,7 +75,6 @@ namespace Dingo::Net
 		void SyncCounters();
 
 	private:
-		std::unique_ptr<Transport> m_Inner;
 		ConditionerParams m_Params;
 		std::mt19937 m_Rng;
 		Queue m_Queue;

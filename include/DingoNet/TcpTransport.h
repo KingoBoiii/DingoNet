@@ -2,6 +2,7 @@
 
 #include "DingoNet/Transport.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +51,7 @@ namespace Dingo::Net
 		void Disconnect(PeerId peer) override;
 		void Close() override;
 		std::string Describe() const override { return m_Describe; }
+		TransportCapabilities Capabilities() const override { return { m_Params.MaxFrameBytes, (std::min)(m_Params.MaxFrameBytes, MAX_UNRELIABLE_BYTES), false, true }; }
 
 		// The listening port for a host, the remote port for a client.
 		uint16_t GetPort() const { return m_Port; }

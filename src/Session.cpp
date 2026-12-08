@@ -133,6 +133,11 @@ namespace Dingo::Net
 		m_Seats.assign(static_cast<size_t>(m_Params.MaxSlots), Seat{});
 	}
 
+	bool Session::StartsSession(std::span<const uint8_t> packet)
+	{
+		return !packet.empty() && packet[0] == static_cast<uint8_t>(SessionMessage::Hello);
+	}
+
 	void Session::StartHost(std::unique_ptr<Transport> transport, std::string name)
 	{
 		Start(std::move(transport), std::move(name), true);
@@ -166,6 +171,13 @@ namespace Dingo::Net
 			return;
 		}
 		m_Transport = std::move(transport);
+		m_Transport->SetSessionStartTest(&Session::StartsSession);
+		const TransportCapabilities caps = m_Transport->Capabilities();
+		if (caps.MaxUnreliableBytes < MAX_UNRELIABLE_BYTES)
+		{
+			LogWarn("session: {} carries unreliable packets of at most {} bytes, under the {} the session assumes", m_Transport->Describe(),
+				caps.MaxUnreliableBytes, MAX_UNRELIABLE_BYTES);
+		}
 		m_StartTime = m_Params.Clock ? m_Params.Clock() : std::chrono::steady_clock::now();
 		m_RateIn = m_Transport->BytesIn;
 		m_RateOut = m_Transport->BytesOut;

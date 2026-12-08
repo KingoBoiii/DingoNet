@@ -335,6 +335,11 @@ namespace Dingo::Net
 		m_Impl->Params.ReadBudgetBytes = (std::max)(params.ReadBudgetBytes, static_cast<size_t>(1));
 	}
 
+	TransportCapabilities UdpTransport::Capabilities() const
+	{
+		return { m_Impl->Params.MaxReliableBytes, MAX_UNRELIABLE_BYTES, true, true };
+	}
+
 	std::unique_ptr<UdpTransport> UdpTransport::Listen(const std::string& address, uint16_t port, std::string& error, const UdpParams& params)
 	{
 		return Open(address, port, true, CHANNEL_COUNT, error, params);

@@ -78,6 +78,9 @@ namespace Dingo::Net
 	class Session
 	{
 	public:
+		// True for a session's Hello, the packet that opens a session; a transport tells it from a departed session's tail.
+		static bool StartsSession(std::span<const uint8_t> packet);
+
 		struct Event
 		{
 			enum class Kind : uint8_t
