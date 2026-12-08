@@ -893,6 +893,71 @@ about 0.3 s).
   specifies, inside the per-`Update` byte budget.
 - **Done when**: #8's acceptance list passes.
 
+**Design decisions (2026-12-08)**, where #8 doesn't fit the wire as it is now:
+
+1. **One id, a part byte.** Only `FirstMessageId + 7` is free, so #8's three messages are one
+   `WorldState` (`Both`, `Reliable`) whose body starts with `Part u8`. `Register` claims +0..+7 (the
+   0xE8 limit stays). `k_ReplicationProtocol` 2 → 3.
+
+   | Part | Dir | Body after the part byte |
+   |---|---|---|
+   | 0 `Begin` | host → joiner | Epoch u8, HostTime u32 ms, ObjectCount u16, ChunkCount u16, TotalBytes u32, settings bytes (the rest) |
+   | 1 `Chunk` | host → joiner | Index u16, entries to the end: NetId u16, Kind u16, Owner u8, OwnerGen u8, InitialLength u16, initial, TrackLength u8, track |
+   | 2 `End` | host → joiner | ChunkCount u16, Crc32 u32 (IEEE, over the chunks' entry bytes in order) |
+   | 3 `Done` | joiner → host | empty |
+
+   `TotalBytes` is the sum of the chunks' entry bytes.
+2. **No Tick or Seed in `Begin`.** The core has neither; a game puts them in its `WriteWorldSettings`
+   bytes.
+3. **`Done` acknowledgement** (not in #8). A client drops its queued messages on `Epoch`, so an `End`
+   that lands in the same `Session::Update` as a `BeginEpoch` is lost and the host can't tell. The
+   joiner answers `End` with `Done`; the host counts a slot synced only then and raises `Synced`
+   (`Owner` = that slot) on its side too.
+4. **Ordering by a per-joiner outbox.** At the first `Poll` that sees a new seat (or, at the host's first
+   `Poll`, every seated client) the host snapshots the whole world into its chunks at once. While a
+   slot's outbox holds anything, every reliable replication message for it (`Spawn`, `Despawn`,
+   `OwnerChanged`, `OwnershipDenied`) is appended behind it, so the joiner gets them after `End` in
+   order. `Update` drains each outbox up to `WorldStateBytesPerUpdate` (per slot, at least one message).
+   Tracks go to a syncing slot as usual; the joiner drops and counts them (`DroppedSyncing()`).
+5. **Client applies at `End`, atomically.** Chunks are decoded and buffered; at `End` (chunk count,
+   object count, byte count and CRC all match) the world is replaced and the events come in one batch:
+   `Synced` first (`Initial` = the settings bytes, so the game loads them before the objects), then one
+   `Spawned` per object, and a `TrackEntry` (time = `HostTime`) per object with track bytes. A mismatch
+   is `SyncFailed` with nothing applied.
+6. **`SyncFailed` carries a reason** (`Event::Failure`: `Checksum`, `MissingChunk`, `Malformed`,
+   `Timeout`); the state goes back to `Idle`. `SyncTimeout` counts from entering `Syncing` and restarts
+   at each `WorldState` part (no progress for that long), so a big world on a slow link isn't cut off.
+7. **Epochs.** The host drops every outbox and restarts the sync of each seated slot whose `Done` it
+   hasn't had (a snapshot of the new, usually empty world). A client drops its partial snapshot; `Syncing`
+   stays `Syncing`, `Ready` stays `Ready`, and a `Begin` while `Ready` or `Idle` starts a new sync (a
+   second `Synced` after an epoch race is expected).
+8. **Host state**: `SlotSyncState(slot)` (`Idle` empty seat, `Syncing` until `Done`, `Ready`) and
+   `QueuedBytes(slot)` (its outbox). A leave frees both; a leave and rejoin in one frame starts over.
+   The host keeps each object's initial bytes for snapshots; `Spawn` refuses initial bytes over 65535.
+9. **Known limit**: the budget does not see the transport's queue, so a link slower than
+   `WorldStateBytesPerUpdate` × the update rate grows it (TCP drops the peer at 4 MB). The `Replicator`
+   must be registered before the session starts, or the joiner's `Begin` finds no handler and times out.
+
+**As built (2026-12-08)**: branch `feat/v0.4-late-join` (283 tests, 26 new in `tests/LateJoinTests.cpp`, fake
+clock except the TCP large-world test; the run stays about 33 s). Beyond the decisions above:
+
+- **65000-byte cap** instead of 65535: `Spawn` refuses larger initial bytes, `ChunkBytes` is clamped to
+  1..65000 where used, and `WriteWorldSettings` output over it is logged and sent empty, so every
+  `WorldState` part fits TCP's 64 KiB frame with its headers and the epoch stamp.
+- **Seats with no sync yet**: a reliable message for a seated slot the host hasn't snapshotted is not
+  sent (its snapshot, taken later in the same `Poll`, already holds the change). With the two-pass
+  `Poll` (every reclaim first, then the new seats' snapshots), a leave and a join in one frame never
+  send the joiner an `OwnerChanged` ahead of its `Begin`.
+- **Send failure**: a failed `Session::Send` while draining keeps the outbox and retries at the next
+  `Update` (one warning per sync).
+- **Client details**: a `Begin` that fails to decode is `DroppedMalformed` and leaves the sync alone; a
+  `Begin` also clears queued tracks, pending requests and the host-ms unwrap. The host accepts `Done`
+  only from a `Syncing` slot whose `End` has gone out (a duplicate or early one is ignored).
+- **Stats**: `Sent` counts a reliable message queued behind a snapshot when it is queued, and the
+  `WorldState` parts when they are sent.
+- A Sonnet diff review: 7 Low findings, plus 2 test gaps (tiny `ChunkBytes`/budget, stale `Done`), all
+  fixed. `k_ReplicationProtocol` = 3; the session wire and `k_SessionProtocol` stay 2.
+
 ### Phase 5 — release v0.4.0 (~2 h)
 
 - A cross-OS `NetCheck` run with replication over UDP (Windows host, Linux client).
