@@ -224,7 +224,7 @@ namespace Dingo::Net::Testing
 			out.ToHost = *client.Live.begin();
 			if (lazy)
 			{
-				const Bytes probe{ 0xC0 };
+				const Bytes probe(1, 0xC0);
 				client.Link->Send(out.ToHost, probe, Delivery::Reliable);
 				if (!Pump(host, client, [&] { return host.Live.size() == 1; }, options.TimeCap))
 				{

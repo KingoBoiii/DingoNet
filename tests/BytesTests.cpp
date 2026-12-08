@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,49 @@ namespace
 	{
 		const float d = std::fmod(std::fabs(a - b), 360.0f);
 		return (std::min)(d, 360.0f - d);
+	}
+
+	double AngleBetweenDegrees(const Quat& a, const Quat& b)
+	{
+		const double w = static_cast<double>(a.W) * b.W + static_cast<double>(a.X) * b.X + static_cast<double>(a.Y) * b.Y + static_cast<double>(a.Z) * b.Z;
+		const double x = static_cast<double>(a.W) * -b.X + static_cast<double>(a.X) * b.W + static_cast<double>(a.Y) * -b.Z - static_cast<double>(a.Z) * -b.Y;
+		const double y = static_cast<double>(a.W) * -b.Y - static_cast<double>(a.X) * -b.Z + static_cast<double>(a.Y) * b.W + static_cast<double>(a.Z) * -b.X;
+		const double z = static_cast<double>(a.W) * -b.Z + static_cast<double>(a.X) * -b.Y - static_cast<double>(a.Y) * -b.X + static_cast<double>(a.Z) * b.W;
+		return 2.0 * std::atan2(std::sqrt(x * x + y * y + z * z), std::fabs(w)) * 180.0 / 3.14159265358979323846;
+	}
+
+	Quat Normalized(double x, double y, double z, double w)
+	{
+		const double norm = std::sqrt(x * x + y * y + z * z + w * w);
+		return { static_cast<float>(x / norm), static_cast<float>(y / norm), static_cast<float>(z / norm), static_cast<float>(w / norm) };
+	}
+
+	std::vector<Quat> RandomQuats(size_t count)
+	{
+		std::mt19937 rng(12345);
+		const auto unit = [&rng] { return (static_cast<double>(rng()) + 1.0) / 4294967297.0; };
+		const auto gaussians = [&unit](double& a, double& b)
+		{
+			const double radius = std::sqrt(-2.0 * std::log(unit()));
+			const double angle = 6.283185307179586 * unit();
+			a = radius * std::cos(angle);
+			b = radius * std::sin(angle);
+		};
+		std::vector<Quat> quats;
+		quats.reserve(count);
+		for (size_t i = 0; i < count; i++)
+		{
+			double x, y, z, w;
+			gaussians(x, y);
+			gaussians(z, w);
+			quats.push_back(Normalized(x, y, z, w));
+		}
+		return quats;
+	}
+
+	bool IsIdentity(const Quat& q)
+	{
+		return q.X == 0.0f && q.Y == 0.0f && q.Z == 0.0f && q.W == 1.0f;
 	}
 
 	uint32_t Bits(float value)
@@ -244,7 +288,7 @@ TEST(BytesTruncatedReadsReturnZeroAndStayFailed)
 	CHECK(empty.Coord() == 0.0f);
 	CHECK(!empty.Ok());
 
-	const std::vector<uint8_t> one = { 0x7F };
+	const std::vector<uint8_t> one(1, 0x7F);
 	ByteReader r16(one);
 	CHECK(r16.U16() == 0);
 	CHECK(!r16.Ok());
@@ -307,11 +351,182 @@ TEST(BytesPeekAndClear)
 	w.Clear();
 	CHECK(w.Size() == 0);
 	w.U8(9);
-	CHECK(w.Data() == std::vector<uint8_t>{ 9 });
+	CHECK(w.Data() == std::vector<uint8_t>(1, 9));
 
 	const uint8_t raw[] = { 5, 6 };
 	ByteReader r{ std::span<const uint8_t>(raw) };
 	CHECK(r.U8() == 5);
 	CHECK(r.Remaining() == 1);
 	CHECK(r.Ok());
+}
+
+TEST(BytesQuat32StaysWithinPointOneFiveDegrees)
+{
+	double worst = 0.0;
+	for (const Quat& q : RandomQuats(100000))
+	{
+		ByteWriter w;
+		w.Quat32(q);
+		CHECK(w.Size() == 4);
+		ByteReader r(w.Data());
+		const Quat decoded = r.Quat32();
+		worst = (std::max)(worst, AngleBetweenDegrees(q, decoded));
+	}
+	CHECK(worst <= 0.15);
+}
+
+TEST(BytesQuat24StaysWithinOnePointTwoDegrees)
+{
+	double worst = 0.0;
+	for (const Quat& q : RandomQuats(100000))
+	{
+		ByteWriter w;
+		w.Quat24(q);
+		CHECK(w.Size() == 3);
+		ByteReader r(w.Data());
+		const Quat decoded = r.Quat24();
+		worst = (std::max)(worst, AngleBetweenDegrees(q, decoded));
+	}
+	CHECK(worst <= 1.2);
+}
+
+TEST(BytesQuatNegatedEncodesAlikeAndNonUnitIsNormalised)
+{
+	for (const Quat& q : RandomQuats(2000))
+	{
+		const Quat negated{ -q.X, -q.Y, -q.Z, -q.W };
+		const Quat scaled{ q.X * 4.0f, q.Y * 4.0f, q.Z * 4.0f, q.W * 4.0f };
+		ByteWriter a;
+		ByteWriter b;
+		ByteWriter c;
+		a.Quat32(q);
+		a.Quat24(q);
+		b.Quat32(negated);
+		b.Quat24(negated);
+		c.Quat32(scaled);
+		c.Quat24(scaled);
+		CHECK(a.Data() == b.Data());
+		ByteReader reader(c.Data());
+		ByteReader expected(a.Data());
+		CHECK(AngleBetweenDegrees(reader.Quat32(), expected.Quat32()) < 0.01);
+		CHECK(AngleBetweenDegrees(reader.Quat24(), expected.Quat24()) < 0.01);
+	}
+}
+
+TEST(BytesQuatDegenerateInputsDecodeToIdentity)
+{
+	const float nan = std::numeric_limits<float>::quiet_NaN();
+	const float inf = std::numeric_limits<float>::infinity();
+	const Quat inputs[] = { { nan, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f, nan }, { inf, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 1.0f } };
+	for (const Quat& q : inputs)
+	{
+		ByteWriter w;
+		w.Quat32(q);
+		w.Quat24(q);
+		ByteReader r(w.Data());
+		CHECK(IsIdentity(r.Quat32()));
+		CHECK(IsIdentity(r.Quat24()));
+		CHECK(r.Ok());
+	}
+}
+
+TEST(BytesQuatGoldenBytes)
+{
+	const Quat on32{ 0.980428f, 0.123156f, 0.0f, -0.153598f };
+	const Quat on24{ 0.190813f, 0.0f, -0.258146f, 0.947076f };
+	ByteWriter w;
+	w.Quat32({ 0.0f, 0.0f, 0.0f, 1.0f });
+	w.Quat32(on32);
+	w.Quat32({ -on32.X, -on32.Y, -on32.Z, -on32.W });
+	w.Quat24({ 0.0f, 0.0f, 0.0f, 1.0f });
+	w.Quat24(on24);
+	w.Quat24({ 0.0f, 0.0f, -1.0f, 0.0f });
+	const std::vector<uint8_t> expected = {
+		0xFF, 0xFD, 0xF7, 0xDF,
+		0x90, 0xFD, 0x87, 0x25,
+		0x90, 0xFD, 0x87, 0x25,
+		0x7E, 0xBF, 0xDF,
+		0x50, 0x3F, 0xE8,
+		0x7E, 0xBF, 0x9F };
+	CHECK(w.Data() == expected);
+}
+
+TEST(BytesQuat24IgnoresItsSpareBitAndClampsMalformedCodes)
+{
+	const std::vector<uint8_t> spare = { 0x7F, 0xBF, 0xDF };
+	ByteReader a(spare);
+	CHECK(IsIdentity(a.Quat24()));
+
+	const std::vector<uint8_t> malformed = { 0xFE, 0xFF, 0xFF };
+	ByteReader b(malformed);
+	const Quat q = b.Quat24();
+	CHECK(std::isfinite(q.X) && std::isfinite(q.Y) && std::isfinite(q.Z) && std::isfinite(q.W));
+	CHECK(Near(q.X * q.X + q.Y * q.Y + q.Z * q.Z + q.W * q.W, 1.0f, 1e-5f));
+}
+
+TEST(BytesQuatShortReadFails)
+{
+	const std::vector<uint8_t> shortData = { 1, 2 };
+	ByteReader r(shortData);
+	r.Quat24();
+	CHECK(!r.Ok());
+	ByteReader r32(shortData);
+	r32.Quat32();
+	CHECK(!r32.Ok());
+}
+
+TEST(BytesCoord24RoundTripsWithinHalfACentimetre)
+{
+	std::mt19937 rng(777);
+	ByteWriter w;
+	std::vector<float> values;
+	for (int i = 0; i < 10000; i++)
+	{
+		values.push_back(static_cast<float>(static_cast<double>(rng()) / 4294967295.0 * 2000.0 - 1000.0));
+		w.Coord24(values.back());
+	}
+	CHECK(w.Size() == 30000);
+	ByteReader r(w.Data());
+	for (const float value : values)
+	{
+		CHECK(Near(r.Coord24(), value, 0.005f + 1e-4f));
+	}
+	CHECK(r.Ok());
+}
+
+TEST(BytesCoord24ClampsNanAndGoldenBytes)
+{
+	const float nan = std::numeric_limits<float>::quiet_NaN();
+	ByteWriter w;
+	w.Coord24(1.5f);
+	w.Coord24(-1.5f);
+	w.Coord24(0.25f);
+	w.Coord24(1e6f);
+	w.Coord24(-1e6f);
+	w.Coord24(nan);
+	w.Coord24(std::numeric_limits<float>::infinity());
+	const std::vector<uint8_t> expected = {
+		0x96, 0x00, 0x00,
+		0x6A, 0xFF, 0xFF,
+		0x19, 0x00, 0x00,
+		0xFF, 0xFF, 0x7F,
+		0x00, 0x00, 0x80,
+		0x00, 0x00, 0x00,
+		0xFF, 0xFF, 0x7F };
+	CHECK(w.Data() == expected);
+
+	ByteReader r(w.Data());
+	CHECK(Near(r.Coord24(), 1.5f, 1e-6f));
+	CHECK(Near(r.Coord24(), -1.5f, 1e-6f));
+	CHECK(Near(r.Coord24(), 0.25f, 1e-6f));
+	CHECK(Near(r.Coord24(), 83886.07f, 0.01f));
+	CHECK(Near(r.Coord24(), -83886.08f, 0.01f));
+	CHECK(r.Coord24() == 0.0f);
+	CHECK(Near(r.Coord24(), 83886.07f, 0.01f));
+	CHECK(r.Ok());
+
+	const std::vector<uint8_t> shortData = { 1, 2 };
+	ByteReader shortReader(shortData);
+	shortReader.Coord24();
+	CHECK(!shortReader.Ok());
 }

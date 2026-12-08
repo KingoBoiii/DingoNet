@@ -15,13 +15,15 @@ namespace Dingo::Net
 		constexpr int64_t k_BucketCount = 8;
 		constexpr int64_t k_MaxSlewMs = 2;
 		constexpr size_t k_MaxEntryBytes = 255;
-		constexpr size_t k_BatchHeaderBytes = 6;
+		constexpr size_t k_PacketHeaderBytes = 2;
+		constexpr size_t k_GroupHeaderBytes = 5;
 		constexpr size_t k_EntryOverheadBytes = 4;
 
 		constexpr int64_t k_MaxJumpMs = 5000;
 		constexpr int64_t k_MaxAheadMs = 1000;
 		constexpr int k_ResetAfterRejects = 32;
 		constexpr size_t k_MaxQueuedTracks = 4096;
+		constexpr size_t k_MaxQueuedGroups = 64;
 
 		uint32_t ToMs(double seconds)
 		{
@@ -165,13 +167,14 @@ namespace Dingo::Net
 		m_NextId = 1;
 		m_Pending.clear();
 		m_Tracks.clear();
+		m_Outgoing.clear();
 		m_Relay.clear();
 		m_HasHostMs = false;
 	}
 
 	void Replicator::Reclaim(int slot)
 	{
-		std::erase_if(m_Relay, [slot](const RelayBatch& batch) { return batch.Source == slot; });
+		std::erase_if(m_Relay, [slot](const Group& group) { return group.Source == slot; });
 		for (auto& [id, object] : m_Objects)
 		{
 			if (object.Owner != slot)
@@ -190,7 +193,7 @@ namespace Dingo::Net
 
 	std::vector<uint8_t> Replicator::Header(Msg message) const
 	{
-		return { IdOf(message) };
+		return std::vector<uint8_t>(1, IdOf(message));
 	}
 
 	void Replicator::SendTo(int slot, const std::vector<uint8_t>& bytes, Msg message)
@@ -577,7 +580,7 @@ namespace Dingo::Net
 		return true;
 	}
 
-	std::optional<int64_t> Replicator::Restamp(int slot, uint32_t senderMs, int64_t recvMs)
+	std::optional<int64_t> Replicator::Restamp(int slot, uint32_t senderMs, int64_t recvMs, RestampPacket& packet)
 	{
 		SlotClock& clock = m_Clocks[static_cast<size_t>(slot)];
 		if (clock.HasLastSender && static_cast<int32_t>(senderMs - clock.LastSender) < 0)
@@ -589,9 +592,13 @@ namespace Dingo::Net
 		if (clock.HasApplied && std::abs(static_cast<int64_t>(sample) - clock.Applied) > k_MaxJumpMs)
 		{
 			m_DroppedTimestamps++;
-			if (++clock.RejectStreak >= k_ResetAfterRejects)
+			if (!packet.Rejected)
 			{
-				clock = {};
+				packet.Rejected = true;
+				if (++clock.RejectStreak >= k_ResetAfterRejects)
+				{
+					clock = {};
+				}
 			}
 			return std::nullopt;
 		}
@@ -622,10 +629,11 @@ namespace Dingo::Net
 			clock.Applied = sample;
 			clock.HasApplied = true;
 		}
-		else
+		else if (!packet.Slewed)
 		{
 			clock.Applied += (std::clamp)(estimate - clock.Applied, -k_MaxSlewMs, k_MaxSlewMs);
 		}
+		packet.Slewed = true;
 		int64_t stamped = (std::min)(sender + clock.Applied, recvMs + k_MaxAheadMs);
 		if (clock.HasLast)
 		{
@@ -668,25 +676,49 @@ namespace Dingo::Net
 	bool Replicator::OnTrackBatch(int slot, std::span<const uint8_t> body)
 	{
 		Poll();
-		ByteReader reader(body);
-		const uint32_t senderMs = reader.U32();
-		const uint8_t count = reader.U8();
-		std::vector<WireEntry> entries;
-		entries.reserve(count);
-		for (uint8_t i = 0; i < count && reader.Ok(); i++)
+		struct ParsedGroup
 		{
-			WireEntry entry;
-			entry.Id = reader.U16();
-			entry.Gen = reader.U8();
-			const uint8_t length = reader.U8();
-			entry.Data.reserve(length);
-			for (uint8_t b = 0; b < length && reader.Ok(); b++)
-			{
-				entry.Data.push_back(reader.U8());
-			}
-			entries.push_back(std::move(entry));
+			uint32_t SenderMs = 0;
+			std::vector<WireEntry> Entries;
+		};
+		ByteReader reader(body);
+		const uint8_t groupCount = reader.U8();
+		if (!reader.Ok() || groupCount == 0)
+		{
+			return false;
 		}
-		if (!reader.Ok() || reader.Remaining() != 0)
+		std::vector<ParsedGroup> groups;
+		groups.reserve((std::min<size_t>)(groupCount, reader.Remaining() / 5));
+		for (uint8_t g = 0; g < groupCount; g++)
+		{
+			ParsedGroup group;
+			group.SenderMs = reader.U32();
+			const uint8_t count = reader.U8();
+			if (!reader.Ok() || count == 0)
+			{
+				return false;
+			}
+			group.Entries.reserve((std::min<size_t>)(count, reader.Remaining() / 4));
+			for (uint8_t i = 0; i < count && reader.Ok(); i++)
+			{
+				WireEntry entry;
+				entry.Id = reader.U16();
+				entry.Gen = reader.U8();
+				const uint8_t length = reader.U8();
+				entry.Data.reserve((std::min<size_t>)(length, reader.Remaining()));
+				for (uint8_t b = 0; b < length && reader.Ok(); b++)
+				{
+					entry.Data.push_back(reader.U8());
+				}
+				group.Entries.push_back(std::move(entry));
+			}
+			if (!reader.Ok())
+			{
+				return false;
+			}
+			groups.push_back(std::move(group));
+		}
+		if (reader.Remaining() != 0)
 		{
 			return false;
 		}
@@ -697,17 +729,52 @@ namespace Dingo::Net
 			{
 				return true;
 			}
-			const int64_t recvMs = static_cast<int64_t>(std::floor(m_Session.Now() * 1000.0));
-			const std::optional<int64_t> restamped = Restamp(slot, senderMs, recvMs);
-			if (!restamped)
+			RestampPacket packet;
+			for (ParsedGroup& parsed : groups)
 			{
-				return true;
+				const int64_t recvMs = static_cast<int64_t>(std::floor(m_Session.Now() * 1000.0));
+				const std::optional<int64_t> restamped = Restamp(slot, parsed.SenderMs, recvMs, packet);
+				if (!restamped)
+				{
+					continue;
+				}
+				const int64_t stamped = *restamped;
+				Group relay;
+				relay.Source = slot;
+				relay.TimeMs = stamped;
+				for (WireEntry& entry : parsed.Entries)
+				{
+					const auto it = m_Objects.find(entry.Id);
+					if (it == m_Objects.end())
+					{
+						m_DroppedUnknown++;
+					}
+					else if (it->second.Gen != entry.Gen)
+					{
+						m_DroppedStaleOwner++;
+					}
+					else if (it->second.Owner != slot)
+					{
+						m_DroppedNotOwner++;
+					}
+					else
+					{
+						QueueTrack(entry.Id, slot, stamped, entry.Data);
+						relay.Entries.push_back(std::move(entry));
+					}
+				}
+				if (!relay.Entries.empty())
+				{
+					m_Relay.push_back(std::move(relay));
+				}
 			}
-			const int64_t stamped = *restamped;
-			RelayBatch relay;
-			relay.Source = slot;
-			relay.TimeMs = stamped;
-			for (WireEntry& entry : entries)
+			return true;
+		}
+
+		for (ParsedGroup& parsed : groups)
+		{
+			const int64_t hostMs = UnwrapHostMs(parsed.SenderMs);
+			for (WireEntry& entry : parsed.Entries)
 			{
 				const auto it = m_Objects.find(entry.Id);
 				if (it == m_Objects.end())
@@ -718,90 +785,90 @@ namespace Dingo::Net
 				{
 					m_DroppedStaleOwner++;
 				}
-				else if (it->second.Owner != slot)
+				else if (it->second.Owner == m_Session.LocalSlot() || it->second.Releasing)
 				{
 					m_DroppedNotOwner++;
 				}
 				else
 				{
-					QueueTrack(entry.Id, slot, stamped, entry.Data);
-					relay.Entries.push_back(std::move(entry));
+					QueueTrack(entry.Id, it->second.Owner, hostMs, entry.Data);
 				}
-			}
-			if (!relay.Entries.empty())
-			{
-				m_Relay.push_back(std::move(relay));
-			}
-			return true;
-		}
-
-		const int64_t hostMs = UnwrapHostMs(senderMs);
-		for (WireEntry& entry : entries)
-		{
-			const auto it = m_Objects.find(entry.Id);
-			if (it == m_Objects.end())
-			{
-				m_DroppedUnknown++;
-			}
-			else if (it->second.Gen != entry.Gen)
-			{
-				m_DroppedStaleOwner++;
-			}
-			else if (it->second.Owner == m_Session.LocalSlot() || it->second.Releasing)
-			{
-				m_DroppedNotOwner++;
-			}
-			else
-			{
-				QueueTrack(entry.Id, it->second.Owner, hostMs, entry.Data);
 			}
 		}
 		return true;
 	}
 
-	void Replicator::SendBatches(uint32_t timeMs, const std::vector<OutEntry>& entries, int exceptSlot)
+	std::vector<std::vector<uint8_t>> Replicator::PackGroups(const std::vector<const Group*>& groups)
 	{
 		const size_t limit = m_Session.MaxUnreliablePayload();
+		std::vector<std::vector<uint8_t>> packets;
 		ByteWriter body;
-		size_t count = 0;
+		size_t groupCount = 0;
 		const auto flush = [&]()
 		{
-			if (count == 0)
+			if (groupCount == 0)
 			{
 				return;
 			}
 			ByteWriter packet;
 			packet.U8(IdOf(MsgTrackBatch));
-			packet.U32(timeMs);
-			packet.U8(static_cast<uint8_t>(count));
+			packet.U8(static_cast<uint8_t>(groupCount));
 			PutRaw(packet, body.Data());
-			SendAll(packet.Data(), MsgTrackBatch, Delivery::Unreliable, exceptSlot);
+			packets.push_back(packet.Data());
 			body.Clear();
-			count = 0;
+			groupCount = 0;
 		};
-		for (const OutEntry& entry : entries)
+		for (const Group* group : groups)
 		{
-			const size_t size = k_EntryOverheadBytes + entry.Data.size();
-			if (k_BatchHeaderBytes + size > limit)
+			const uint32_t timeMs = static_cast<uint32_t>((std::max<int64_t>)(group->TimeMs, 0));
+			size_t next = 0;
+			while (next < group->Entries.size())
 			{
-				m_SkippedEntries++;
-				if (m_LoggedSkips.insert((static_cast<uint32_t>(entry.Id) << 2) | 2u).second)
+				const auto sizeOf = [&](size_t index) { return k_EntryOverheadBytes + group->Entries[index].Data.size(); };
+				if (groupCount == 255 || k_PacketHeaderBytes + body.Size() + k_GroupHeaderBytes + sizeOf(next) > limit)
 				{
-					Internal::LogError("replication: track of id {} ({} bytes) does not fit a packet of {}; skipped", entry.Id, entry.Data.size(), limit);
+					flush();
 				}
-				continue;
+				size_t used = k_PacketHeaderBytes + body.Size() + k_GroupHeaderBytes;
+				size_t count = 0;
+				while (next + count < group->Entries.size() && count < 255 && used + sizeOf(next + count) <= limit)
+				{
+					used += sizeOf(next + count);
+					count++;
+				}
+				if (count == 0)
+				{
+					m_SkippedEntries++;
+					next++;
+					continue;
+				}
+				body.U32(timeMs);
+				body.U8(static_cast<uint8_t>(count));
+				for (size_t i = next; i < next + count; i++)
+				{
+					const WireEntry& entry = group->Entries[i];
+					body.U16(entry.Id);
+					body.U8(entry.Gen);
+					body.U8(static_cast<uint8_t>(entry.Data.size()));
+					PutRaw(body, entry.Data);
+				}
+				groupCount++;
+				next += count;
 			}
-			if (k_BatchHeaderBytes + body.Size() + size > limit || count == 255)
-			{
-				flush();
-			}
-			body.U16(entry.Id);
-			body.U8(entry.Gen);
-			body.U8(static_cast<uint8_t>(entry.Data.size()));
-			PutRaw(body, entry.Data);
-			count++;
 		}
 		flush();
+		return packets;
+	}
+
+	void Replicator::SendPackets(int slot, const std::vector<std::vector<uint8_t>>& packets)
+	{
+		for (const std::vector<uint8_t>& packet : packets)
+		{
+			if (m_Session.Send(slot, packet, Delivery::Unreliable) && m_Router)
+			{
+				m_Router->NoteSent(IdOf(MsgTrackBatch), packet.size());
+			}
+		}
 	}
 
 	void Replicator::SendTracks(double time, std::span<const std::pair<NetId, std::span<const uint8_t>>> entries)
@@ -811,8 +878,11 @@ namespace Dingo::Net
 		{
 			return;
 		}
-		std::vector<OutEntry> out;
-		out.reserve(entries.size());
+		const size_t limit = m_Session.MaxUnreliablePayload();
+		Group group;
+		group.Source = m_Session.LocalSlot();
+		group.TimeMs = ToMs(time);
+		group.Entries.reserve(entries.size());
 		for (const auto& [id, data] : entries)
 		{
 			const auto it = m_Objects.find(id);
@@ -833,30 +903,81 @@ namespace Dingo::Net
 				}
 				continue;
 			}
-			out.push_back({ id, it->second.Gen, data });
+			if (k_PacketHeaderBytes + k_GroupHeaderBytes + k_EntryOverheadBytes + data.size() > limit)
+			{
+				m_SkippedEntries++;
+				if (m_LoggedSkips.insert((static_cast<uint32_t>(id) << 2) | 2u).second)
+				{
+					Internal::LogError("replication: track of id {} ({} bytes) does not fit a packet of {}; skipped", id, data.size(), limit);
+				}
+				continue;
+			}
+			WireEntry entry;
+			entry.Id = id;
+			entry.Gen = it->second.Gen;
+			entry.Data.assign(data.begin(), data.end());
+			group.Entries.push_back(std::move(entry));
 		}
-		SendBatches(ToMs(time), out, -1);
+		if (!group.Entries.empty())
+		{
+			if (m_Outgoing.size() >= k_MaxQueuedGroups)
+			{
+				m_Outgoing.erase(m_Outgoing.begin());
+				m_OutgoingOverflowed++;
+				if (!m_LoggedOutgoingOverflow)
+				{
+					m_LoggedOutgoingOverflow = true;
+					Internal::LogWarn("replication: more than {} track groups queued without an Update; dropping the oldest", k_MaxQueuedGroups);
+				}
+			}
+			m_Outgoing.push_back(std::move(group));
+		}
 	}
 
 	void Replicator::Update()
 	{
 		Poll();
-		if (!m_Session.IsHost() || m_Relay.empty())
+		std::vector<Group> own = std::exchange(m_Outgoing, {});
+		std::vector<Group> relay = std::exchange(m_Relay, {});
+		if (!m_Session.Connected() || !HasRemotePeers())
 		{
-			m_Relay.clear();
 			return;
 		}
-		std::vector<RelayBatch> batches = std::move(m_Relay);
-		m_Relay.clear();
-		for (const RelayBatch& batch : batches)
+		if (!m_Session.IsHost())
 		{
-			std::vector<OutEntry> out;
-			out.reserve(batch.Entries.size());
-			for (const WireEntry& entry : batch.Entries)
+			if (!own.empty())
 			{
-				out.push_back({ entry.Id, entry.Gen, entry.Data });
+				std::vector<const Group*> groups;
+				for (const Group& group : own)
+				{
+					groups.push_back(&group);
+				}
+				SendPackets(HOST_SLOT, PackGroups(groups));
 			}
-			SendBatches(static_cast<uint32_t>((std::max<int64_t>)(batch.TimeMs, 0)), out, batch.Source);
+			return;
+		}
+		for (int slot = 1; slot < m_Session.MaxSlots(); slot++)
+		{
+			if (!m_Session.SlotTaken(slot))
+			{
+				continue;
+			}
+			std::vector<const Group*> groups;
+			for (const Group& group : own)
+			{
+				groups.push_back(&group);
+			}
+			for (const Group& group : relay)
+			{
+				if (group.Source != slot)
+				{
+					groups.push_back(&group);
+				}
+			}
+			if (!groups.empty())
+			{
+				SendPackets(slot, PackGroups(groups));
+			}
 		}
 	}
 

@@ -852,6 +852,41 @@ decisions above:
   golden bytes don't change.
 - **Done when**: #7's acceptance list passes, the bandwidth test included.
 
+**Design decision (2026-12-08)**: #7's budget assumed one packet per tick per client, but phase 2's
+relay (decision 5) sent one `TrackBatch` per source plus the host's own: 3 packets per tick for a
+4-player client, 3 × (61 + ~40 header) × 20 Hz ≈ 6.06 KB/s, over the 6 KB/s budget. The owner chose to
+coalesce: a `TrackBatch` body is now `GroupCount u8` + groups (`Time u32, Count u8`, entries), one
+group per source and time; `SendTracks` queues and `Replicator::Update` flushes one packet per
+recipient (the host's own groups first, then every relay group not from that recipient).
+`k_ReplicationProtocol` 1 → 2; the session wire and `k_SessionProtocol` stay 2. This supersedes
+phase 2's decision 5 (the "one batch per source" still holds as one group per source).
+
+**As built (2026-12-08)**: branch `feat/v0.4-poses` (257 tests, 24 new, fake clock only; the run grew
+about 0.3 s).
+
+- **Encodings** (`Bytes.h`, wire): `Coord24` signed 24-bit centimetres (computed in double, clamped,
+  NaN → 0). `Quat32`/`Quat24` smallest three with `H = 2^(n-1) - 1` (511/63) so zero is exact: index in
+  the top 2 bits, then the three others in X, Y, Z, W order; `Quat24`'s bit 0 is spare. Non-finite or
+  zero input → identity; the largest component is made positive, so `q` and `-q` match. The encoder
+  tries the nearest code and its neighbour toward the value per component (8 candidates) and keeps the
+  one that decodes closest; without it the worst case was 0.228° / 1.875° (the rebuilt largest
+  component amplifies rounding), with it 0.1452° / 1.1992° over 100k quaternions, so #7's 0.15° / 1.2°
+  bounds hold, `Quat24`'s with 0.0008° to spare (portable Box-Muller draws, the same on both OSes).
+- **`Math.h`** holds `Vec3` and `Quat`, so `Bytes.h` can take them; `Pose.h` adds `Pose<Bones>`,
+  `POSE_BYTES<Bones>` (`Pose<12>` = 49), `Interpolate`, `Extrapolate`, `WritePose`, `ReadPose`.
+- **Budget**: 4 players, 20 Hz, epochs on: 178 B in one packet per client per tick, 20 × (178 + 40) =
+  4360 B/s down; 62 B, 2040 B/s up; both payloads pinned. One packet only if the host calls `Update` on
+  its send tick (relays queued since the last `Update` coalesce); called every render frame it sends a
+  relay as it arrives (documented). A batch of four `Pose<12>` is one 221 B packet.
+- **Ragdoll feed** (lag 100 ms, jitter 30 ms, 10 % loss, 40 s): hip ≤ 1.7 cm (bound 2.6), joint error
+  ≤ 1.16° while render time is inside the received data (bound 1.75), but up to 20.7° overall (bound 31):
+  rotations hold during extrapolation (#7's choice), at 246°/s that is about 100 ms of hold.
+- **Relay hardening** from the review: decode reserves bounded by the bytes left; the restamp slew and
+  the reject streak count once per packet, not per group; the outgoing queue is capped at 64 groups
+  (`OutgoingOverflowed()`); `Stats(TrackBatch).Sent` counts per recipient packet.
+- A Sonnet diff review: 10 findings (2 Medium, 8 Low), all fixed; single-element `std::vector<uint8_t>{ x }`
+  rewritten as `(1, x)` repo-wide for GCC 15.
+
 ### Phase 4 — late join, issue #8 (~5 h, Opus: wire design)
 
 - `WorldStateBegin`/`Chunk`/`End`, `SyncState`, `Synced`/`SyncFailed` in the `Replicator`, as #8

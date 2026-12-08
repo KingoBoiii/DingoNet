@@ -22,7 +22,7 @@ namespace Dingo::Net
 	inline constexpr int HOST_SLOT = 0;
 
 	// Folded into the game's ContentHash by WithReplication; bumped when the replication messages change.
-	inline constexpr uint16_t k_ReplicationProtocol = 1;
+	inline constexpr uint16_t k_ReplicationProtocol = 2;
 
 	struct ReplicationParams
 	{
@@ -100,10 +100,11 @@ namespace Dingo::Net
 		// Someone else owns it: apply its incoming track.
 		bool ShouldApply(NetId id) const;
 
-		// Owned entries only, time on Session::Now(); split into packets of at most Session::MaxUnreliablePayload().
-		// A host with no clients sends nothing.
+		// Owned entries only, time on Session::Now(). Queues one group and sends nothing: Update() sends everything queued,
+		// at most one packet per recipient (more only past Session::MaxUnreliablePayload()). A host with no clients queues nothing.
 		void SendTracks(double time, std::span<const std::pair<NetId, std::span<const uint8_t>>> entries);
-		// After Session::Update and the router's Dispatch: relays client tracks.
+		// After Session::Update, the router's Dispatch and the game's SendTracks: flushes the queued tracks and, on the host,
+		// relays the clients' groups, one packet per seated client.
 		void Update();
 		std::vector<Event> TakeEvents();
 		std::vector<TrackEntry> TakeTracks();
@@ -118,6 +119,8 @@ namespace Dingo::Net
 		uint64_t DroppedTimestamps() const { return m_DroppedTimestamps; }
 		// Tracks dropped, oldest first, because TakeTracks was not called often enough.
 		uint64_t TracksOverflowed() const { return m_TracksOverflowed; }
+		// SendTracks groups dropped, oldest first, because more than 64 were queued without an Update (logged once).
+		uint64_t OutgoingOverflowed() const { return m_OutgoingOverflowed; }
 
 	private:
 		enum Msg : uint8_t
@@ -148,14 +151,7 @@ namespace Dingo::Net
 			std::vector<uint8_t> Data;
 		};
 
-		struct OutEntry
-		{
-			NetId Id = NO_NET_ID;
-			uint8_t Gen = 0;
-			std::span<const uint8_t> Data;
-		};
-
-		struct RelayBatch
+		struct Group
 		{
 			int Source = 0;
 			int64_t TimeMs = 0;
@@ -197,9 +193,16 @@ namespace Dingo::Net
 		bool OnRelease(int slot, std::span<const uint8_t> body);
 		bool OnTrackBatch(int slot, std::span<const uint8_t> body);
 
-		std::optional<int64_t> Restamp(int slot, uint32_t senderMs, int64_t recvMs);
+		struct RestampPacket
+		{
+			bool Rejected = false;
+			bool Slewed = false;
+		};
+
+		std::optional<int64_t> Restamp(int slot, uint32_t senderMs, int64_t recvMs, RestampPacket& packet);
 		int64_t UnwrapHostMs(uint32_t ms);
-		void SendBatches(uint32_t timeMs, const std::vector<OutEntry>& entries, int exceptSlot);
+		std::vector<std::vector<uint8_t>> PackGroups(const std::vector<const Group*>& groups);
+		void SendPackets(int slot, const std::vector<std::vector<uint8_t>>& packets);
 		void QueueTrack(NetId id, int owner, int64_t timeMs, const std::vector<uint8_t>& data);
 
 	private:
@@ -222,7 +225,8 @@ namespace Dingo::Net
 
 		std::vector<Event> m_Events;
 		std::vector<TrackEntry> m_Tracks;
-		std::vector<RelayBatch> m_Relay;
+		std::vector<Group> m_Outgoing;
+		std::vector<Group> m_Relay;
 
 		uint64_t m_DroppedNotOwner = 0;
 		uint64_t m_DroppedStaleOwner = 0;
@@ -231,6 +235,8 @@ namespace Dingo::Net
 		uint64_t m_DroppedReordered = 0;
 		uint64_t m_DroppedTimestamps = 0;
 		uint64_t m_TracksOverflowed = 0;
+		uint64_t m_OutgoingOverflowed = 0;
+		bool m_LoggedOutgoingOverflow = false;
 		bool m_HasHostMs = false;
 		int64_t m_HostMs = 0;
 	};
