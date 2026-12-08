@@ -13,6 +13,7 @@ The message registry (`Messages.h`, `src/Messages.cpp`) and the unreliable size 
 - `Dispatch(slot, data, isHost)` returns whether a handler ran: an empty packet, unknown id (`DroppedUnknown`), message at the wrong side, short read or trailing bytes is dropped and counted.
 - `Stats(id)` has `Received`, `Sent`, `BytesIn`, `BytesOut` (ids included), `DroppedDirection`, `DroppedMalformed` for a net-debug HUD; `KnownIds`, `NameOf`, `Registered`, `ResetStats`.
 - `Sent` moves only through `NoteSent<T>`, which the session's typed sends call once a packet is handed to the transport.
+- `MessageRouter::OnRaw(id, dir, name, handler(slot, body) -> bool)` registers a runtime id (same checks as `On`; `false` from the handler counts as `DroppedMalformed`), and `NoteSent(id, bytes)` reports a send by id, `Remove(id)` takes a handler off again (its stats stay); `Replicator` uses both because its `FirstMessageId` is a runtime value.
 - The table is heap-allocated once (a handler may call `On`/`Dispatch`); the router is neither copyable nor movable, since a `Session` holds a pointer to it.
 
 ## Unreliable size cap

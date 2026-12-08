@@ -140,6 +140,21 @@ namespace Dingo::Net
 				});
 		}
 
+		// A handler for a runtime id; it returns false for a body it cannot accept (counted as malformed).
+		bool OnRaw(uint8_t id, Direction dir, std::string name, std::function<bool(int slot, std::span<const uint8_t> body)> handler)
+		{
+			return Add(id, dir, std::move(name), std::move(handler));
+		}
+
+		// Takes a handler away (the id may be registered again); its stats stay. False if none was there.
+		bool Remove(uint8_t id)
+		{
+			Entry& entry = m_Entries[id];
+			const bool had = entry.Handler != nullptr;
+			entry.Handler = nullptr;
+			return had;
+		}
+
 		// Whether a handler ran. Unknown ids, a message at the wrong side and a malformed body are dropped and counted.
 		bool Dispatch(int slot, std::span<const uint8_t> data, bool isHost);
 
@@ -151,6 +166,12 @@ namespace Dingo::Net
 			{
 				entry.Name = Detail::MessageName<T>();
 			}
+			NoteSent(Detail::IdOf<T>(), bytes);
+		}
+
+		void NoteSent(uint8_t id, size_t bytes)
+		{
+			Entry& entry = m_Entries[id];
 			entry.Stats.Sent++;
 			entry.Stats.BytesOut += bytes;
 		}

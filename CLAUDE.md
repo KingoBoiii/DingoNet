@@ -27,7 +27,7 @@ src/                     Implementations
 tests/                   DingoNet-Tests: own runner (TestFramework.h), one file per area
   steam/                 DingoNet-SteamTests (only with --steam-sdk): SteamTransport on a fake Steam
 steam/                   SteamTransport source drop, shipped in the package
-docs/                    API details per area: messages, transports, discovery, session, mirror, steam, tests
+docs/                    API details per area: messages, transports, discovery, session, replication, mirror, steam, tests
 scripts/windows/         Generate.bat, Build.bat, Test.bat, Package.bat
 scripts/linux/           Generate.sh, Build.sh, Test.sh, Package.sh
 vendor/premake/          Premake binaries — NEVER modify vendor code
@@ -74,11 +74,12 @@ Do not write code comments unless absolutely necessary. A comment must earn its 
 - **Transports** (`Transport.h`): TCP, UDP (bundled ENet), loopback and the conditioner behind one `Transport` interface; `Delivery::UnreliableSequenced`. Details: `docs/transports.md`, read it before changing a transport.
 - **LAN discovery** (`LanDiscovery.h`): `LanHost` answers and `LanBrowser` lists hosts over raw UDP, query/response, no broadcast beacon. Details: `docs/discovery.md`, read it before changing discovery.
 - **Session** (`Session.h`): handshake, seats, events, pings, timeouts and epochs over a `Transport`. Details: `docs/session.md`, read it before changing the session or its wire.
+- **Replication** (`Replication.h`): `Replicator` gives host-assigned `NetId`s, owner-authoritative ownership (`OwnerGen`), track relay restamped into host time, reclaim on leave and clearing on epochs, over a `Session` and its router (eight game-range ids from `FirstMessageId`; `WithReplication` folds the protocol into the `ContentHash`). Details: `docs/replication.md`, read it before changing replication.
 - **Mirror** (`Mirror.h`): header-only interpolation, extrapolation and render clock for replicated state. Details: `docs/mirror.md`, read it before changing mirror code.
 
 ## Tests
 
-`DingoNet-Tests` uses its own runner (`tests/TestFramework.h`): `TEST(name)` registers a case, `CHECK(cond)` records a failure with file and line, and `main` prints `PASS`/`FAIL` per case and a summary, exiting non-zero on any failure. The whole run (200 tests) takes about 34 s on Windows Debug and 23-34 s on Linux, mostly the UDP tests (real timeouts and retransmits); a test that adds more than a second needs a reason. Rigs, per-file coverage and the cross-OS check (`--tcp-host`/`--tcp-client`): `docs/tests.md`.
+`DingoNet-Tests` uses its own runner (`tests/TestFramework.h`): `TEST(name)` registers a case, `CHECK(cond)` records a failure with file and line, and `main` prints `PASS`/`FAIL` per case and a summary, exiting non-zero on any failure. The whole run (233 tests) takes about 33 s on Windows Debug and 23-34 s on Linux, mostly the UDP tests (real timeouts and retransmits); a test that adds more than a second needs a reason. Rigs, per-file coverage and the cross-OS check (`--tcp-host`/`--tcp-client`): `docs/tests.md`.
 
 ## Third-party vendors
 

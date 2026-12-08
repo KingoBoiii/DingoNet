@@ -185,6 +185,7 @@ namespace Dingo::Net
 		{
 			m_LocalSlot = 0;
 			m_Seats[0] = { true, m_Name, 0, 0.0f, false };
+			m_SeatSerials[0]++;
 		}
 	}
 
@@ -205,6 +206,10 @@ namespace Dingo::Net
 
 	void Session::Shutdown()
 	{
+		if (m_Transport)
+		{
+			m_Now = (std::max)(m_Now, Elapsed());
+		}
 		if (m_Transport)
 		{
 			m_Transport->Close();
@@ -708,6 +713,7 @@ namespace Dingo::Net
 
 		peer.Slot = slot;
 		m_Seats[slot] = { true, name, peer.Id, 0.0f, false };
+		m_SeatSerials[slot]++;
 		WelcomeMessage welcome{ static_cast<uint8_t>(slot), static_cast<uint8_t>(MaxSlots()), m_EpochsOn, m_Epoch, m_Seats[0].Name, {} };
 		for (int i = 1; i < MaxSlots(); i++)
 		{
@@ -758,10 +764,13 @@ namespace Dingo::Net
 		m_LocalSlot = welcome.Slot;
 		m_Seats[0] = { true, FilterName(welcome.HostName), peer.Id, 0.0f, false };
 		m_Seats[welcome.Slot] = { true, m_Name, 0, 0.0f, false };
+		m_SeatSerials[0]++;
+		m_SeatSerials[welcome.Slot]++;
 		m_Events.push_back(MakeEvent(Event::Kind::Welcomed, welcome.Slot, m_Seats[0].Name));
 		for (const SeatEntry& other : welcome.Others)
 		{
 			m_Seats[other.Slot] = { true, FilterName(other.Name), 0, 0.0f, false };
+			m_SeatSerials[other.Slot]++;
 			Event joined = MakeEvent(Event::Kind::Joined, other.Slot, m_Seats[other.Slot].Name);
 			joined.Existing = true;
 			m_Events.push_back(std::move(joined));
@@ -838,6 +847,7 @@ namespace Dingo::Net
 			return;
 		}
 		m_Seats[joined.Slot] = { true, FilterName(joined.Name), 0, 0.0f, false };
+		m_SeatSerials[joined.Slot]++;
 		m_Events.push_back(MakeEvent(Event::Kind::Joined, joined.Slot, m_Seats[joined.Slot].Name));
 	}
 
@@ -1033,6 +1043,16 @@ namespace Dingo::Net
 	int Session::SeatedCount() const
 	{
 		return static_cast<int>(std::count_if(m_Seats.begin(), m_Seats.end(), [](const Seat& seat) { return seat.Taken; }));
+	}
+
+	double Session::Now() const
+	{
+		return Active() ? (std::max)(m_Now, Elapsed()) : m_Now;
+	}
+
+	uint32_t Session::SeatSerial(int slot) const
+	{
+		return slot >= 0 && slot < MaxSlots() ? m_SeatSerials[static_cast<size_t>(slot)] : 0;
 	}
 
 	bool Session::SlotTaken(int slot) const

@@ -3,6 +3,7 @@
 #include "DingoNet/Messages.h"
 #include "DingoNet/Transport.h"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <format>
@@ -231,6 +232,10 @@ namespace Dingo::Net
 		int LocalSlot() const { return m_LocalSlot; }
 		int MaxSlots() const { return static_cast<int>(m_Seats.size()); }
 		int SeatedCount() const;
+		// Seconds since Start on SessionParams::Clock, never going back; the last value once stopped, 0 before the first Start.
+		double Now() const;
+		// Counts every time a seat is taken (never reset), so a leave and a rejoin within one frame still differ. 0 out of range.
+		uint32_t SeatSerial(int slot) const;
 		bool SlotTaken(int slot) const;
 		const std::string& NameOf(int slot) const;
 		// Smoothed round trip to that seat; 0 before the first pong. A client pings only the host, so on a
@@ -356,6 +361,7 @@ namespace Dingo::Net
 		int m_LocalSlot = -1;
 		std::vector<Peer> m_Peers;
 		std::vector<Seat> m_Seats;
+		std::array<uint32_t, MAX_SESSION_SLOTS> m_SeatSerials{};
 		std::vector<Event> m_Events;
 		std::vector<Message> m_Messages;
 		std::chrono::steady_clock::time_point m_StartTime{};
