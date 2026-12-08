@@ -794,6 +794,58 @@ Steam messages). A custom transport or a decorator never parses game messages.
   `k_SessionProtocol` stay 2.
 - **Done when**: #6's acceptance list passes, and `docs/replication.md` exists.
 
+**Design decisions (2026-12-08)**, where #6 doesn't fit the API as it is:
+
+1. **Runtime ids**: `FirstMessageId` is a runtime value, so `MessageRouter` gains
+   `OnRaw(id, dir, name, handler(slot, body))` and `NoteSent(id, bytes)` beside the typed ones.
+2. **No event forwarding**: the `Replicator` polls the session on every call: `GetEpoch()` (a change
+   clears ids and ownership), a new `Session::SeatSerial(slot)` (bumped at every join, so a leave and a
+   rejoin in one frame still reclaim), and `Connected()` (a client clears on `Lost`/`Stop`).
+3. **One clock**: a public `Session::Now()` (seconds since `Start`, `SessionParams::Clock` honoured);
+   `SendTracks(time, …)` takes a time on that clock, and the host measures receive time with it.
+4. **`TrackEntry`** = `{ NetId Id; int Owner; double Time; std::vector<uint8_t> Data; }`, `Time` in host
+   time (as received on a client, restamped on the host).
+5. **One `TrackBatch` per source**: a batch's single `Time` can't hold several senders' stamps, so the
+   host relays one batch per source slot (beside its own) in the same `Update`.
+6. **Slewed restamp**: the applied per-slot offset moves toward the windowed minimum by at most 2 ms
+   per batch, and a slot's restamped time never goes back, so stamps stay monotonic with spacing close
+   to the sender's while the estimate settles.
+7. **Events everywhere**: `Spawned`, `Despawned`, `OwnerChanged` fire on the peer that caused them too,
+   the host included, so one game path handles them (singleplayer included).
+8. **Host requests** go through the same arbitration (`MinHold`, `AllowTransfer`), decided at once.
+   `WithReplication(contentHash, params)` folds `k_ReplicationProtocol` and `FirstMessageId` into the hash.
+
+Known limit until #8: a client that joins after a `Spawn` never sees it; a track entry for an unknown
+id (its `Spawn` still in flight on another channel) is dropped and counted.
+
+**As built (2026-12-08)**: branch `feat/v0.4-replication` (233 tests, 33 new, on a fake clock). Beyond the
+decisions above:
+
+- **Router**: `OnRaw` handlers return `bool` (false counts `DroppedMalformed`), and `Remove(id)` lets
+  `~Replicator` drop its seven handlers, so the router must outlive the `Replicator`. Ids are
+  `FirstMessageId + 0..6` in #6's table order; `+7` stays free for #8, so `Register` refuses a
+  `FirstMessageId` above `0xE8` and registers all seven or none.
+- **Session**: `Now()` is 0 before the first `Start` and keeps its last value after `Stop` (flushed at
+  shutdown, so it never goes back); `SeatSerial` is never reset and bumps at every seat taken, slot 0 at
+  `StartHost` included.
+- **Arbitration**: `AllowTransfer`, when set, replaces the `MinHold` rule; the asker's seen `OwnerGen` is
+  ignored (always judged against the current state); the current owner's own request gets a unicast
+  `OwnerChanged`. A client's `ReleaseOwnership` makes `Owns`/`ShouldApply` false at once until the host's
+  `OwnerChanged`. `OwnerOf`/`Owns`/`ShouldApply` are read-only: they show the state as of the last
+  non-const call.
+- **Tracks**: `TrackBatch` goes `Unreliable`, not `UnreliableSequenced` (sequencing is per peer and the
+  relay mixes sources). A stale `OwnerGen` is checked before not-owner. The host restamp caps at receive
+  time + 1 s, drops a batch more than 5 s off the slot's offset (`DroppedTimestamps`, the clock restarts
+  after 32 in a row) and one older than the slot's last (`DroppedReordered`); a client unwraps the u32 ms
+  stamp. The track queue is capped at 4096 (`TracksOverflowed`). Counters: `DroppedNotOwner`,
+  `DroppedStaleOwner`, `DroppedUnknown`, `SkippedEntries` (not owned, over 255 bytes, or too big for a packet).
+- **Clearing** (epoch change, own seat change, client loss) raises no events and restarts ids at 1. A
+  vacated seat is reclaimed even with no rejoin: `OwnerChanged` then `Reclaimed` per object on the host.
+- A Sonnet diff review: 12 findings (5 Medium, 7 Low), all fixed. No session wire change
+  (`k_SessionProtocol` stays 2; `k_ReplicationProtocol` = 1).
+- `TcpConnectGivesUpAfterTheConnectTimeout` (unchanged here) fails now and then in WSL2 Distribution runs
+  (real clock); CI is the check.
+
 ### Phase 3 — poses, issue #7 (~3 h, Sonnet)
 
 - `Coord24`, `Quat32`, `Quat24` in `Bytes.h` and header-only `Pose.h` as #7 specifies; the existing
