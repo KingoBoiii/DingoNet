@@ -760,6 +760,31 @@ Steam messages). A custom transport or a decorator never parses game messages.
 - **Done when**: all built-in transports and the example pass the kit on both OSes; test time grows by
   under a second; `docs/transports.md` and `CLAUDE.md` updated; #4 closed.
 
+**As built (2026-12-08)**: `e86e568`, PR #21 (200 tests; 12 Steam tests). Changes from the design above:
+
+- **A session-start hook replaces Steam's `0xF0` peek.** `SetSessionStartTest(SessionStartTest)` is a
+  `Transport` virtual (no-op by default) taking `std::function<bool(std::span<const uint8_t>)>`;
+  `Session::Start` installs `Session::StartsSession` (first byte is `Hello`), and `SteamTransport::Create`
+  installs it too. `TransportDecorator` forwards it; a decorator that transforms bytes must wrap it so the
+  test sees what the session sent. An empty test means no packet starts a session.
+- **`TransportCapabilities`** has four fields: `MaxReliableBytes` (64 KiB default), `MaxUnreliableBytes`
+  (`MAX_UNRELIABLE_BYTES`), `UnreliableMayDrop` (false on TCP and loopback) and `SequencedIsOrdered`
+  (false on Steam, where `UnreliableSequenced` goes out as plain `Unreliable`). `TransportDecorator`
+  reports its inner one's.
+- **The kit** (`Dingo::Net::Testing`): `RunTransportConformance(factory, options)` takes a factory of
+  `ConformanceRig { Host, Client }` and returns `ConformanceResult { Failures, Skipped }` with
+  `Passed()`; a check that doesn't apply (sequenced order when `SequencedIsOrdered` is false) is a skip,
+  not a pass. `ConformanceOptions`: `TimeCap` (2 s per poll loop), `HostConnectsOnFirstPacket` (Steam:
+  the host learns of a client from its first packet, so the kit sends a probe) and
+  `DisconnectNotifiesPeer` (false on Steam: the kit doesn't wait for the other end's `Disconnected`).
+  The kit runs beside the existing `tests/TransportTests.cpp` cases rather than replacing them.
+- The worked example is `tests/ExampleDecorator.h` (a metrics decorator, about 60 lines).
+- A Sonnet diff review: 9 findings, all fixed. No wire change (`k_SessionProtocol` stays 2).
+- **Not met**: test time grew about 1.6 s (29.2 → 30.8 s), mostly the stricter `Close` and unreliable
+  kit checks. #4 is verified as covered by v0.3 but left open on the owner's call.
+- On Steam, `UnreliableSequenced` is still not sequenced; the 2-byte sequence belongs to #5's
+  `SteamSocketsTransport`.
+
 ### Phase 2 — replication core, issue #6 (~6 h, Opus: wire design)
 
 - `Replication.h` / `Replicator` as #6 specifies: host-assigned `NetId`s, ownership with `OwnerGen`,

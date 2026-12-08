@@ -17,7 +17,7 @@ DingoNet is a cross-platform C++20 netcode library for DingoEngine games: byte s
 ## Project structure
 
 ```
-include/DingoNet/        Public API headers: plain C++20, no platform header
+include/DingoNet/        Public API headers: plain C++20, no platform header; Testing/ holds the header-only transport conformance kit
 src/                     Implementations
   Internal/              Logging helpers (Internal::LogInfo...), the unreliable size check
   Platform/              Socket.h (internal socket API, one SocketError enum), Socket.cpp,
@@ -78,7 +78,7 @@ Do not write code comments unless absolutely necessary. A comment must earn its 
 
 ## Tests
 
-`DingoNet-Tests` uses its own runner (`tests/TestFramework.h`): `TEST(name)` registers a case, `CHECK(cond)` records a failure with file and line, and `main` prints `PASS`/`FAIL` per case and a summary, exiting non-zero on any failure. The whole run (191 tests) takes about 34 s on Windows Debug and 23-34 s on Linux, mostly the UDP tests (real timeouts and retransmits); a test that adds more than a second needs a reason. Rigs, per-file coverage and the cross-OS check (`--tcp-host`/`--tcp-client`): `docs/tests.md`.
+`DingoNet-Tests` uses its own runner (`tests/TestFramework.h`): `TEST(name)` registers a case, `CHECK(cond)` records a failure with file and line, and `main` prints `PASS`/`FAIL` per case and a summary, exiting non-zero on any failure. The whole run (200 tests) takes about 34 s on Windows Debug and 23-34 s on Linux, mostly the UDP tests (real timeouts and retransmits); a test that adds more than a second needs a reason. Rigs, per-file coverage and the cross-OS check (`--tcp-host`/`--tcp-client`): `docs/tests.md`.
 
 ## Third-party vendors
 

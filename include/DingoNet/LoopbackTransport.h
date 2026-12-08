@@ -2,6 +2,7 @@
 
 #include "DingoNet/Transport.h"
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,6 +34,7 @@ namespace Dingo::Net
 		void Disconnect(PeerId peer) override;
 		void Close() override;
 		std::string Describe() const override;
+		TransportCapabilities Capabilities() const override { return { (std::numeric_limits<size_t>::max)(), MAX_UNRELIABLE_BYTES, false, true }; }
 
 	private:
 		struct Peer

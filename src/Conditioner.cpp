@@ -26,7 +26,7 @@ namespace Dingo::Net
 	}
 
 	Conditioner::Conditioner(std::unique_ptr<Transport> inner, ConditionerParams params)
-		: m_Inner(std::move(inner)), m_Params(std::move(params)), m_Rng(m_Params.Seed)
+		: TransportDecorator(std::move(inner)), m_Params(std::move(params)), m_Rng(m_Params.Seed)
 	{
 	}
 
@@ -56,6 +56,13 @@ namespace Dingo::Net
 	{
 		return std::format("{} (conditioned: {:.0f} ms lag, {:.0f} ms jitter, {:.1f}% loss)", m_Inner->Describe(),
 			m_Params.LagSeconds * 1000.0, m_Params.JitterSeconds * 1000.0, m_Params.Loss * 100.0f);
+	}
+
+	TransportCapabilities Conditioner::Capabilities() const
+	{
+		TransportCapabilities caps = m_Inner->Capabilities();
+		caps.UnreliableMayDrop = true;
+		return caps;
 	}
 
 	void Conditioner::SyncCounters()

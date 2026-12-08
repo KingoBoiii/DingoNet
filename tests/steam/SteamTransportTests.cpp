@@ -2,6 +2,7 @@
 
 #include "SessionMessages.h"
 #include "SteamTransport.h"
+#include "TransportTestUtils.h"
 
 #include <DingoNet/Bytes.h>
 #include <DingoNet/Session.h>
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -110,6 +112,10 @@ namespace
 			Calls++;
 			const auto* bytes = static_cast<const uint8_t*>(data);
 			Sent.push_back({ to.GetSteamID64(), Bytes(bytes, bytes + size) });
+			if (Peer && channel == 0)
+			{
+				Peer->Inbox.push_back({ Self, Bytes(bytes, bytes + size) });
+			}
 			return channel == 0 ? k_EResultOK : k_EResultFail;
 		}
 
@@ -157,6 +163,8 @@ namespace
 			return k_ESteamNetworkingConnectionState_None;
 		}
 
+		FakeMessages* Peer = nullptr;
+		uint64_t Self = 0;
 		int Calls = 0;
 		std::deque<std::pair<uint64_t, Bytes>> Inbox;
 		std::vector<std::pair<uint64_t, Bytes>> Sent;
@@ -199,6 +207,17 @@ namespace
 		CCallbackMgr::Dispatch(failed);
 	}
 
+	std::unique_ptr<SteamTransport> MakeTransport(ISteamNetworkingMessages* messages, uint64_t host, SteamTransport::Allowed allowed,
+		SteamTransport::Log log = {}, std::function<bool()> isAlive = {})
+	{
+		auto t = SteamTransport::Create(messages, host, std::move(allowed), std::move(log), std::move(isAlive));
+		if (t)
+		{
+			t->SetSessionStartTest(&Session::StartsSession);
+		}
+		return t;
+	}
+
 	Bytes Hello(std::string_view name)
 	{
 		ByteWriter w;
@@ -219,17 +238,17 @@ TEST(SteamTransportDrainsStaleMessagesOnCreate)
 	steam.Inbox.push_back({ ANN, { 1 } });
 	steam.Inbox.push_back({ ANN, { 2 } });
 	std::vector<std::string> log;
-	auto t = SteamTransport::Create(&steam, 0, &AnnAllowed, [&log](LogLevel, std::string_view m) { log.emplace_back(m); });
+	auto t = MakeTransport(&steam, 0, &AnnAllowed, [&log](LogLevel, std::string_view m) { log.emplace_back(m); });
 	CHECK(t != nullptr && steam.Inbox.empty());
 	CHECK(log.size() == 1 && log[0].find("2 stale") != std::string::npos);
-	CHECK(SteamTransport::Create(nullptr, 0, &AnnAllowed) == nullptr);
-	CHECK(SteamTransport::Create(&steam, 0, &AnnAllowed, {}, [] { return false; }) == nullptr);
+	CHECK(MakeTransport(nullptr, 0, &AnnAllowed) == nullptr);
+	CHECK(MakeTransport(&steam, 0, &AnnAllowed, {}, [] { return false; }) == nullptr);
 }
 
 TEST(SteamTransportHostTakesOnlyAllowedUsers)
 {
 	FakeMessages steam;
-	auto t = SteamTransport::Create(&steam, 0, &AnnAllowed);
+	auto t = MakeTransport(&steam, 0, &AnnAllowed);
 	CHECK(t != nullptr);
 	if (!t)
 	{
@@ -258,7 +277,7 @@ TEST(SteamTransportClientTalksOnlyToTheHost)
 {
 	FakeMessages steam;
 	std::vector<std::string> log;
-	auto t = SteamTransport::Create(&steam, HOST, {}, [&log](LogLevel, std::string_view m) { log.emplace_back(m); });
+	auto t = MakeTransport(&steam, HOST, {}, [&log](LogLevel, std::string_view m) { log.emplace_back(m); });
 	CHECK(t != nullptr);
 	if (!t)
 	{
@@ -291,7 +310,7 @@ TEST(SteamTransportMakesNoSteamCallOnceSteamIsDown)
 		SessionParams params;
 		params.Protocol = 7;
 		host.SetParams(params);
-		host.StartHost(SteamTransport::Create(&steam, 0, &AnnAllowed, {}, [&alive] { return alive; }), "Host");
+		host.StartHost(MakeTransport(&steam, 0, &AnnAllowed, {}, [&alive] { return alive; }), "Host");
 		steam.Inbox.push_back({ ANN, Hello("Ann") });
 		host.Update();
 		CHECK(host.SeatedCount() == 2);
@@ -313,7 +332,7 @@ TEST(SteamTransportMakesNoSteamCallOnceSteamIsDown)
 TEST(SteamTransportIsInertAfterClose)
 {
 	FakeMessages steam;
-	auto t = SteamTransport::Create(&steam, 0, &AnnAllowed);
+	auto t = MakeTransport(&steam, 0, &AnnAllowed);
 	CHECK(t != nullptr);
 	if (!t)
 	{
@@ -338,7 +357,7 @@ TEST(SteamTransportIsInertAfterClose)
 	CHECK(p.Packets.empty() && p.Events.empty());
 	CHECK(steam.Calls == 0 && steam.Accepted.empty());
 
-	auto u = SteamTransport::Create(&steam, 0, &AnnAllowed);
+	auto u = MakeTransport(&steam, 0, &AnnAllowed);
 	CHECK(u != nullptr);
 	if (!u)
 	{
@@ -353,7 +372,7 @@ TEST(SteamTransportIsInertAfterClose)
 TEST(SteamTransportLetsANewSessionsHelloThroughTheIgnoreWindow)
 {
 	FakeMessages steam;
-	auto t = SteamTransport::Create(&steam, 0, &AnnAllowed);
+	auto t = MakeTransport(&steam, 0, &AnnAllowed);
 	CHECK(t != nullptr);
 	if (!t)
 	{
@@ -376,6 +395,27 @@ TEST(SteamTransportLetsANewSessionsHelloThroughTheIgnoreWindow)
 	CHECK(p.Packets.size() == 2 && p.Packets[0].Data == hello && p.Packets[1].Data == Bytes({ 3 }));
 }
 
+TEST(SteamTransportWithoutAStartTestNeverEndsTheIgnoreWindow)
+{
+	FakeMessages steam;
+	auto t = SteamTransport::Create(&steam, 0, &AnnAllowed);
+	CHECK(t != nullptr);
+	if (!t)
+	{
+		return;
+	}
+	t->SetSessionStartTest({});
+	steam.Inbox.push_back({ ANN, { 1 } });
+	Polled p;
+	p.From(*t);
+	t->Disconnect(ANN);
+
+	steam.Inbox.push_back({ ANN, Hello("Ann") });
+	p.From(*t);
+	CHECK(p.Packets.empty() && p.Events.empty());
+	CHECK(t->Capabilities().MaxUnreliableBytes == MAX_UNRELIABLE_BYTES && !t->Capabilities().SequencedIsOrdered);
+}
+
 TEST(SteamTransportHostSeatsARejoinWhoseHelloBeatsTheLobby)
 {
 	FakeMessages steam;
@@ -384,7 +424,7 @@ TEST(SteamTransportHostSeatsARejoinWhoseHelloBeatsTheLobby)
 	SessionParams params;
 	params.Protocol = 7;
 	host.SetParams(params);
-	host.StartHost(SteamTransport::Create(&steam, 0, [&inLobby](uint64_t user) { return user == ANN && inLobby; }), "Host");
+	host.StartHost(MakeTransport(&steam, 0, [&inLobby](uint64_t user) { return user == ANN && inLobby; }), "Host");
 	RequestSession(ANN);
 	steam.Inbox.push_back({ ANN, Hello("Ann") });
 	host.Update();
@@ -412,7 +452,7 @@ TEST(SteamTransportHostAcceptsASessionOnceTheLobbyListsItsUser)
 {
 	FakeMessages steam;
 	bool inLobby = false;
-	auto t = SteamTransport::Create(&steam, 0, [&inLobby](uint64_t user) { return user == ANN && inLobby; });
+	auto t = MakeTransport(&steam, 0, [&inLobby](uint64_t user) { return user == ANN && inLobby; });
 	CHECK(t != nullptr);
 	if (!t)
 	{
@@ -437,7 +477,7 @@ TEST(SteamTransportHoldsABoundedBacklogUntilTheLobbyListsItsUser)
 {
 	FakeMessages steam;
 	bool inLobby = false;
-	auto t = SteamTransport::Create(&steam, 0, [&inLobby](uint64_t user) { return user == ANN && inLobby; });
+	auto t = MakeTransport(&steam, 0, [&inLobby](uint64_t user) { return user == ANN && inLobby; });
 	CHECK(t != nullptr);
 	if (!t)
 	{
@@ -467,7 +507,7 @@ TEST(SteamTransportHoldsNothingBeforeAHelloNorAfterTheSessionFails)
 {
 	FakeMessages steam;
 	bool inLobby = false;
-	auto t = SteamTransport::Create(&steam, 0, [&inLobby](uint64_t user) { return (user == ANN || user == STRANGER) && inLobby; });
+	auto t = MakeTransport(&steam, 0, [&inLobby](uint64_t user) { return (user == ANN || user == STRANGER) && inLobby; });
 	CHECK(t != nullptr);
 	if (!t)
 	{
@@ -482,4 +522,26 @@ TEST(SteamTransportHoldsNothingBeforeAHelloNorAfterTheSessionFails)
 	inLobby = true;
 	p.From(*t);
 	CHECK(p.Events.empty() && p.Packets.empty() && t->BytesIn == 0);
+}
+
+TEST(SteamTransportPassesTheTransportConformanceKit)
+{
+	std::unique_ptr<FakeMessages> hostSteam;
+	std::unique_ptr<FakeMessages> clientSteam;
+	const auto factory = [&]
+	{
+		hostSteam = std::make_unique<FakeMessages>();
+		clientSteam = std::make_unique<FakeMessages>();
+		hostSteam->Peer = clientSteam.get();
+		hostSteam->Self = HOST;
+		clientSteam->Peer = hostSteam.get();
+		clientSteam->Self = ANN;
+		return Testing::ConformanceRig{ MakeTransport(hostSteam.get(), 0, &AnnAllowed), MakeTransport(clientSteam.get(), HOST, {}) };
+	};
+	Testing::ConformanceOptions options;
+	options.HostConnectsOnFirstPacket = true;
+	options.DisconnectNotifiesPeer = false;
+	const auto result = Testing::RunTransportConformance(factory, options);
+	CHECK(TransportTest::Conforms(result));
+	CHECK(result.Skipped.size() == 1 && result.Skipped[0].Check == "unreliable-sequenced-order");
 }

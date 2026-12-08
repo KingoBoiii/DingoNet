@@ -25,6 +25,25 @@ using TransportTest::LogCapture;
 namespace
 {
 
+	class SmallTransport final : public TransportDecorator
+	{
+	public:
+		SmallTransport(std::unique_ptr<Transport> inner, size_t maxUnreliable)
+			: TransportDecorator(std::move(inner)), m_MaxUnreliable(maxUnreliable)
+		{
+		}
+
+		TransportCapabilities Capabilities() const override
+		{
+			TransportCapabilities caps = TransportDecorator::Capabilities();
+			caps.MaxUnreliableBytes = m_MaxUnreliable;
+			return caps;
+		}
+
+	private:
+		size_t m_MaxUnreliable;
+	};
+
 	using Kind = Session::Event::Kind;
 	using Bytes = std::vector<uint8_t>;
 
@@ -1637,4 +1656,16 @@ TEST(SessionEpochMessagesAreDroppedWhenMalformedOrOnTheWrongSide)
 	a.S.BeginEpoch();
 	CHECK(a.S.GetEpoch() == 8);
 	CHECK(log.Warnings() >= 4);
+}
+
+TEST(SessionWarnsOnceWhenTheTransportCarriesLessThanTheUnreliableCap)
+{
+	LogCapture log;
+	Session roomy;
+	roomy.StartHost(LoopbackTransport::Listen(), "Host");
+	CHECK(log.Warnings() == 0);
+
+	Session small;
+	small.StartHost(std::make_unique<SmallTransport>(LoopbackTransport::Listen(), MAX_UNRELIABLE_BYTES - 1), "Host");
+	CHECK(log.Warnings() == 1);
 }

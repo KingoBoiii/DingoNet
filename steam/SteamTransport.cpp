@@ -1,5 +1,7 @@
 #include "SteamTransport.h"
 
+#include <DingoNet/Session.h>
+
 #include <chrono>
 #include <format>
 #include <unordered_map>
@@ -22,8 +24,6 @@ namespace Dingo::Net
 	namespace
 	{
 		constexpr int CHANNEL = 0;
-		// A Session's Hello: only a new session starts with it, never a packet still in flight from the one we let go.
-		constexpr uint8_t SESSION_HELLO = 0xF0;
 		// A host's copy of the lobby lists a returning member later than that member's Hello arrives over a Steam
 		// session still open from the last game: the Hello is held this long, not dropped.
 		constexpr auto HOLD_TIME = std::chrono::seconds(3);
@@ -90,6 +90,7 @@ namespace Dingo::Net
 		std::vector<PeerEvent> Pending;
 		bool Announced = false;
 		bool Closed = false;
+		SessionStartTest StartTest;
 
 		// Held only from a Hello on: what comes before it is a departed session's tail, not a rejoin.
 		void Hold(uint64_t user, std::span<const uint8_t> data, std::chrono::steady_clock::time_point now)
@@ -97,7 +98,7 @@ namespace Dingo::Net
 			auto it = Waiting.find(user);
 			if (it == Waiting.end())
 			{
-				if (data.empty() || data[0] != SESSION_HELLO) return;
+				if (!StartTest || !StartTest(data)) return;
 				if (Waiting.size() >= MAX_HELD_USERS)
 				{
 					Say(LogLevel::Warn, std::format("dropped a Hello from {} (already holding {} users not in the lobby)", user, MAX_HELD_USERS));
@@ -199,6 +200,7 @@ namespace Dingo::Net
 		t->m_Impl->Allow = std::move(allowed);
 		t->m_Impl->Logger = std::move(log);
 		t->m_Impl->IsAlive = std::move(isAlive);
+		t->m_Impl->StartTest = &Session::StartsSession;
 		if (host != 0) t->m_Impl->Peers.insert(host);
 		return t;
 	}
@@ -206,6 +208,16 @@ namespace Dingo::Net
 	SteamTransport::~SteamTransport()
 	{
 		Close();
+	}
+
+	TransportCapabilities SteamTransport::Capabilities() const
+	{
+		return { static_cast<size_t>(k_cbMaxSteamNetworkingSocketsMessageSizeSend), MAX_UNRELIABLE_BYTES, true, false };
+	}
+
+	void SteamTransport::SetSessionStartTest(SessionStartTest test)
+	{
+		if (m_Impl) m_Impl->StartTest = std::move(test);
 	}
 
 	void SteamTransport::Send(PeerId to, std::span<const uint8_t> data, Delivery delivery)
@@ -286,7 +298,7 @@ namespace Dingo::Net
 			{
 				SteamNetworkingMessage_t* m = messages[i];
 				const uint64_t from = m->m_identityPeer.GetSteamID64();
-				if (m->m_cbSize > 0 && static_cast<const uint8_t*>(m->m_pData)[0] == SESSION_HELLO)
+				if (impl.StartTest && impl.StartTest({ static_cast<const uint8_t*>(m->m_pData), static_cast<size_t>(m->m_cbSize) }))
 				{
 					impl.Recent.erase(from);
 				}

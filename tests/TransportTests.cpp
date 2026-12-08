@@ -1,15 +1,21 @@
 #include "TestFramework.h"
+#include "ExampleDecorator.h"
 #include "TransportTestUtils.h"
 
 #include <DingoNet/Bytes.h>
 #include <DingoNet/Conditioner.h>
 #include <DingoNet/LoopbackTransport.h>
+#include <DingoNet/TcpTransport.h>
+#include <DingoNet/UdpTransport.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
+#include <string>
 #include <vector>
 
 using namespace Dingo::Net;
+using TransportTest::Conforms;
 using TransportTest::Endpoint;
 using TransportTest::LogCapture;
 using TransportTest::Pattern;
@@ -421,4 +427,174 @@ TEST(ConditionerFollowsAClockThatJumpsBack)
 	client.Poll();
 	host.Poll();
 	CHECK(host.Packets.size() == 2);
+}
+
+TEST(ExampleDecoratorCountsPerDeliveryAndPerPeerAndForwardsTheRest)
+{
+	LoopbackPair pair = CreateLoopbackPair();
+	Example::MetricsTransport metrics(std::move(pair.Client));
+	Endpoint host{ pair.Host.get() };
+	Endpoint client{ &metrics };
+	host.Poll();
+	client.Poll();
+	const PeerId toHost = client.Find(Kind::Connected)->Peer;
+	const PeerId toClient = host.Find(Kind::Connected)->Peer;
+
+	CHECK(metrics.Describe() == "loopback client" && metrics.Describe() == metrics.Inner().Describe());
+	CHECK(metrics.Capabilities().UnreliableMayDrop == false);
+
+	metrics.Send(toHost, Text("abc"), Delivery::Reliable);
+	metrics.Send(toHost, Text("de"), Delivery::Unreliable);
+	metrics.Send(toHost, Text("f"), Delivery::Unreliable);
+	host.Poll();
+	CHECK(host.Packets.size() == 3);
+	CHECK(metrics.Sent(Delivery::Reliable).Packets == 1 && metrics.Sent(Delivery::Reliable).Bytes == 3);
+	CHECK(metrics.Sent(Delivery::Unreliable).Packets == 2 && metrics.Sent(Delivery::Unreliable).Bytes == 3);
+	CHECK(metrics.Sent(Delivery::UnreliableSequenced).Packets == 0);
+	CHECK(metrics.BytesOut == 6 && pair.Client == nullptr);
+
+	host.Link->Send(toClient, Text("hello"), Delivery::Reliable);
+	client.Poll();
+	CHECK(client.Packets.size() == 1);
+	CHECK(metrics.ReceivedFrom(toHost).Packets == 1 && metrics.ReceivedFrom(toHost).Bytes == 5);
+	CHECK(metrics.ReceivedFrom(toHost + 1).Packets == 0);
+	CHECK(metrics.BytesIn == 5);
+}
+
+TEST(TransportDecoratorForwardsDisconnectAndClose)
+{
+	LoopbackPair pair = CreateLoopbackPair();
+	Example::MetricsTransport metrics(std::move(pair.Client));
+	Endpoint host{ pair.Host.get() };
+	Endpoint client{ &metrics };
+	host.Poll();
+	client.Poll();
+	CHECK(host.Has(Kind::Connected) && client.Has(Kind::Connected));
+
+	metrics.Close();
+	host.Poll();
+	CHECK(host.Has(Kind::Disconnected));
+}
+
+namespace
+{
+
+	using Dingo::Net::Testing::ConformanceRig;
+
+	ConformanceRig TcpRig()
+	{
+		std::string error;
+		ConformanceRig rig;
+		rig.Host = TcpTransport::Listen("127.0.0.1", 0, error);
+		if (rig.Host)
+		{
+			rig.Client = TcpTransport::Connect("127.0.0.1", static_cast<TcpTransport&>(*rig.Host).GetPort(), error);
+		}
+		return rig;
+	}
+
+	ConformanceRig UdpRig()
+	{
+		std::string error;
+		ConformanceRig rig;
+		rig.Host = UdpTransport::Listen("127.0.0.1", 0, error);
+		if (rig.Host)
+		{
+			rig.Client = UdpTransport::Connect("127.0.0.1", static_cast<UdpTransport&>(*rig.Host).GetPort(), error);
+		}
+		return rig;
+	}
+
+	ConformanceRig LoopbackRig()
+	{
+		LoopbackPair pair = CreateLoopbackPair();
+		return { std::move(pair.Host), std::move(pair.Client) };
+	}
+
+	ConformanceRig ConditionerRig()
+	{
+		LoopbackPair pair = CreateLoopbackPair();
+		return { std::make_unique<Conditioner>(std::move(pair.Host)), std::make_unique<Conditioner>(std::move(pair.Client)) };
+	}
+
+	ConformanceRig MetricsRig()
+	{
+		LoopbackPair pair = CreateLoopbackPair();
+		return { std::make_unique<Example::MetricsTransport>(std::move(pair.Host)), std::make_unique<Example::MetricsTransport>(std::move(pair.Client)) };
+	}
+
+}
+
+TEST(TcpPassesTheTransportConformanceKit)
+{
+	LogCapture log;
+	const auto result = Dingo::Net::Testing::RunTransportConformance(&TcpRig);
+	CHECK(Conforms(result));
+	CHECK(result.Skipped.empty());
+}
+
+TEST(UdpPassesTheTransportConformanceKit)
+{
+	LogCapture log;
+	const auto result = Dingo::Net::Testing::RunTransportConformance(&UdpRig);
+	CHECK(Conforms(result));
+	CHECK(result.Skipped.empty());
+}
+
+TEST(LoopbackPassesTheTransportConformanceKit)
+{
+	LogCapture log;
+	const auto result = Dingo::Net::Testing::RunTransportConformance(&LoopbackRig);
+	CHECK(Conforms(result));
+	CHECK(result.Skipped.empty());
+}
+
+TEST(ConditionerPassesTheTransportConformanceKit)
+{
+	LogCapture log;
+	const auto result = Dingo::Net::Testing::RunTransportConformance(&ConditionerRig);
+	CHECK(Conforms(result));
+	CHECK(result.Skipped.empty());
+}
+
+TEST(ExampleDecoratorPassesTheTransportConformanceKit)
+{
+	LogCapture log;
+	const auto result = Dingo::Net::Testing::RunTransportConformance(&MetricsRig);
+	CHECK(Conforms(result));
+	CHECK(result.Skipped.empty());
+}
+
+namespace
+{
+
+	class DuplicatingTransport final : public TransportDecorator
+	{
+	public:
+		using TransportDecorator::TransportDecorator;
+
+		void Poll(std::vector<Packet>& packets, std::vector<PeerEvent>& events) override
+		{
+			const size_t first = packets.size();
+			TransportDecorator::Poll(packets, events);
+			const size_t last = packets.size();
+			for (size_t i = first; i < last; i++)
+			{
+				packets.push_back(packets[i]);
+			}
+		}
+	};
+
+}
+
+TEST(ConformanceKitReportsABrokenTransportAsData)
+{
+	LogCapture log;
+	const auto result = Dingo::Net::Testing::RunTransportConformance([]
+	{
+		LoopbackPair pair = CreateLoopbackPair();
+		return ConformanceRig{ std::make_unique<DuplicatingTransport>(std::move(pair.Host)), std::move(pair.Client) };
+	});
+	CHECK(!result.Passed());
+	CHECK(std::any_of(result.Failures.begin(), result.Failures.end(), [](const auto& failure) { return failure.Check == "reliable"; }));
 }

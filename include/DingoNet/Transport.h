@@ -2,8 +2,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Dingo::Net
@@ -63,6 +66,20 @@ namespace Dingo::Net
 		std::string Detail;
 	};
 
+	struct TransportCapabilities
+	{
+		size_t MaxReliableBytes = 64 * 1024;
+		size_t MaxUnreliableBytes = MAX_UNRELIABLE_BYTES;
+		// False where unreliable packets travel reliably and in order (TCP, loopback).
+		bool UnreliableMayDrop = true;
+		// False where UnreliableSequenced goes out as plain Unreliable and may arrive after a newer one.
+		bool SequencedIsOrdered = true;
+	};
+
+	// Tells a packet that opens a new session from the tail of a departed one. The session installs it; a
+	// decorator that transforms bytes must wrap it so the test sees what the session sent.
+	using SessionStartTest = std::function<bool(std::span<const uint8_t> packet)>;
+
 	// Moves bytes between machines. A host sees many peers; a client sees one, the host. Everything is
 	// pumped by Poll() once a frame: no threads. A peer we Disconnect() raises no event on our side.
 	class Transport
@@ -78,9 +95,51 @@ namespace Dingo::Net
 		virtual void Close() = 0;
 		// For logs: "tcp host 127.0.0.1:27960", "loopback host".
 		virtual std::string Describe() const = 0;
+		virtual TransportCapabilities Capabilities() const { return {}; }
+		virtual void SetSessionStartTest(SessionStartTest test) { (void)test; }
 
 		uint64_t BytesIn = 0;
 		uint64_t BytesOut = 0;
+	};
+
+	// A transport that wraps another and overrides only what it changes (compression, metrics, capture). Calls
+	// forward to the inner one. Its own BytesIn/BytesOut count what crosses its boundary: the default Send adds
+	// the size it was given, the default Poll the size of each packet it appended.
+	class TransportDecorator : public Transport
+	{
+	public:
+		explicit TransportDecorator(std::unique_ptr<Transport> inner) : m_Inner(std::move(inner)) {}
+
+		TransportDecorator(const TransportDecorator&) = delete;
+		TransportDecorator& operator=(const TransportDecorator&) = delete;
+
+		void Send(PeerId to, std::span<const uint8_t> data, Delivery delivery) override
+		{
+			BytesOut += data.size();
+			m_Inner->Send(to, data, delivery);
+		}
+
+		void Poll(std::vector<Packet>& packets, std::vector<PeerEvent>& events) override
+		{
+			const size_t first = packets.size();
+			m_Inner->Poll(packets, events);
+			for (size_t i = first; i < packets.size(); i++)
+			{
+				BytesIn += packets[i].Data.size();
+			}
+		}
+
+		void Disconnect(PeerId peer) override { m_Inner->Disconnect(peer); }
+		void Close() override { m_Inner->Close(); }
+		std::string Describe() const override { return m_Inner->Describe(); }
+		TransportCapabilities Capabilities() const override { return m_Inner->Capabilities(); }
+		void SetSessionStartTest(SessionStartTest test) override { m_Inner->SetSessionStartTest(std::move(test)); }
+
+		Transport& Inner() { return *m_Inner; }
+		const Transport& Inner() const { return *m_Inner; }
+
+	protected:
+		std::unique_ptr<Transport> m_Inner;
 	};
 
 }
