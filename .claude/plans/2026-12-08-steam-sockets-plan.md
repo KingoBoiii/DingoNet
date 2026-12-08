@@ -99,6 +99,10 @@ Checked against the SDK at `Headstone/vendor/steam/public` (`SteamNetworkingSock
    Steam lingers on its own thread, and `SteamAPI_Shutdown` right after `Close` can cut it short
    (documented). On `ClosedByPeer` / `ProblemDetectedLocally` the handle is freed with
    `CloseConnection` as the SDK requires.
+   *As built:* a host's `Close` may drop the unflushed reliable tail, because the SDK's
+   `CloseListenSocket` closes the connections accepted on it ungracefully. There is no drain state: for a
+   graceful shutdown a game `Disconnect`s its peers and keeps polling a few frames before `Close`. A
+   client's `Close` is unaffected.
 10. **Start-up**: `Listen`/`Connect` call `InitAuthentication()` and `InitRelayNetworkAccess()` so
     the first connect doesn't wait on certificates and relay pings. The client checks that the
     connected identity is the host it asked for.

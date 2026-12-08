@@ -124,6 +124,9 @@ if _OPTIONS["steam-sdk"] then
 		{
 			"steam/SteamTransport.h",
 			"steam/SteamTransport.cpp",
+			"steam/SteamEndReason.h",
+			"steam/SteamSocketsTransport.h",
+			"steam/SteamSocketsTransport.cpp",
 			"tests/steam/**.cpp",
 			"tests/steam/**.h",
 			"tests/*.h",
