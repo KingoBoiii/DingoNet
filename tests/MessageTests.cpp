@@ -252,7 +252,7 @@ TEST(MessageDispatchDropsMalformedBodies)
 
 	CHECK(!router.Dispatch(1, truncated, true));
 	CHECK(!router.Dispatch(1, trailing, true));
-	CHECK(!router.Dispatch(1, std::vector<uint8_t>{ Move::Id }, true));
+	CHECK(!router.Dispatch(1, std::vector<uint8_t>(1, Move::Id), true));
 	CHECK(moves == 0);
 	CHECK(router.Stats(Move::Id).DroppedMalformed == 3);
 	CHECK(router.Stats(Move::Id).Received == 0);
@@ -326,7 +326,7 @@ TEST(MessageRegistrationRefusesDuplicatesAndReservedIds)
 	CHECK(!router.Registered(Reserved::Id));
 	CHECK(router.Registered(Move::Id));
 	CHECK(router.NameOf(Move::Id) == "Move");
-	CHECK(router.KnownIds() == std::vector<uint8_t>{ Move::Id });
+	CHECK(router.KnownIds() == std::vector<uint8_t>(1, Move::Id));
 }
 
 TEST(MessageCountersTrackTrafficAndDrops)
