@@ -10,7 +10,6 @@
 #include <cstring>
 #include <memory>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -104,6 +103,7 @@ namespace
 		Logs HostLogs;
 		Logs ClientLogs;
 		bool Alive = true;
+		std::chrono::steady_clock::time_point Time{};
 		std::unique_ptr<SteamSocketsTransport> Host;
 		std::unique_ptr<SteamSocketsTransport> Client;
 
@@ -118,6 +118,7 @@ namespace
 				if (level == LogLevel::Error) logs.Errors++;
 			};
 			params.IsAlive = [this] { return Alive; };
+			params.Clock = [this] { return Time; };
 			return params;
 		}
 
@@ -224,7 +225,7 @@ TEST(SteamSocketsHostRefusesAUserOutsideTheLobbyAfterAdmitWait)
 	CHECK(host.Events.empty() && client.Events.empty());
 	CHECK(rig.Net.Sockets(HOST).Connections().size() == 1);
 
-	std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	rig.Time += std::chrono::milliseconds(100);
 	host.From(*rig.Host);
 	rig.Settle();
 	client.From(*rig.Client);
@@ -244,7 +245,7 @@ TEST(SteamSocketsHostAdmitsAUserTheLobbyListsLate)
 	Polled host;
 	Polled client;
 	host.From(*rig.Host);
-	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	rig.Time += std::chrono::milliseconds(50);
 	host.From(*rig.Host);
 	CHECK(host.Events.empty());
 

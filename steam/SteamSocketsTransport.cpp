@@ -97,6 +97,11 @@ namespace Dingo::Net
 			return !Closed && Alive();
 		}
 
+		std::chrono::steady_clock::time_point Now() const
+		{
+			return Params.Clock ? Params.Clock() : std::chrono::steady_clock::now();
+		}
+
 		void Say(LogLevel level, const std::string& message) const
 		{
 			if (Params.Log) Params.Log(level, message);
@@ -266,7 +271,7 @@ namespace Dingo::Net
 			Sockets->CloseConnection(handle, END_NOT_IN_LOBBY, "too many pending connections", false);
 		}
 		else
-			Pending.emplace(handle, Waiting{ from, std::chrono::steady_clock::now() + Params.AdmitWait });
+			Pending.emplace(handle, Waiting{ from, Now() + Params.AdmitWait });
 	}
 
 	std::unique_ptr<SteamSocketsTransport> SteamSocketsTransport::Listen(ISteamNetworkingSockets* sockets, ISteamNetworkingUtils* utils, Allowed allowed, SteamSocketsParams params)
@@ -417,7 +422,7 @@ namespace Dingo::Net
 		if (!m_Impl || !m_Impl->Usable()) return;
 		Impl& impl = *m_Impl;
 
-		const auto now = std::chrono::steady_clock::now();
+		const auto now = impl.Now();
 		std::vector<HSteamNetConnection> waiting;
 		for (const auto& entry : impl.Pending) waiting.push_back(entry.first);
 		for (const HSteamNetConnection handle : waiting)

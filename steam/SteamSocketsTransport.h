@@ -24,6 +24,8 @@ namespace Dingo::Net
 		std::chrono::milliseconds AdmitWait{ 3000 };
 		size_t MaxPendingConnects = 64;
 		size_t MaxReadBytesPerPoll = 256 * 1024;
+		// Null reads std::chrono::steady_clock; a test or a game's own net clock can drive it instead.
+		std::function<std::chrono::steady_clock::time_point()> Clock;
 	};
 
 	// Connection-oriented peer-to-peer over Steam (ISteamNetworkingSockets): one connection per peer, with
