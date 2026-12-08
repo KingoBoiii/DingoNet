@@ -22,11 +22,11 @@ namespace Dingo::Net
 	inline constexpr int HOST_SLOT = 0;
 
 	// Folded into the game's ContentHash by WithReplication; bumped when the replication messages change.
-	inline constexpr uint16_t k_ReplicationProtocol = 2;
+	inline constexpr uint16_t k_ReplicationProtocol = 3;
 
 	struct ReplicationParams
 	{
-		// Eight consecutive game-range ids on the game's router; the Replicator uses the first seven, the eighth is reserved.
+		// Eight consecutive game-range ids on the game's router; the Replicator uses all eight.
 		// At most 0xE8, or the eighth would reach the session's range.
 		uint8_t FirstMessageId = 0xE0;
 		// A despawned id is not handed out again for this long, so a late track never lands on a new object.
@@ -36,6 +36,32 @@ namespace Dingo::Net
 		// Host: may `slot` take `id` from `currentOwner`? When set it replaces the MinHold rule; null: yes once MinHold has passed.
 		// An object the host owns is always granted.
 		std::function<bool(int slot, NetId id, int currentOwner)> AllowTransfer;
+		// Host: a joiner's snapshot is cut into chunks of at most this many entry bytes (an entry larger than that gets a chunk of its own).
+		size_t ChunkBytes = 16 * 1024;
+		// Host: at most this much of a joiner's queued snapshot (and the messages behind it) goes out per Update, per slot (at least one message).
+		// Keeps a large world under TCP's 64 KB frame and 4 MB send-queue caps, which drop the peer.
+		size_t WorldStateBytesPerUpdate = 64 * 1024;
+		// Client: a sync that sees no WorldState message for this long fails with SyncFailure::Timeout.
+		double SyncTimeout = 15.0;
+		// Host: the game's settings for the joiner (seed, tick, ...), and an object's current track value (nothing written: no track).
+		std::function<void(ByteWriter&)> WriteWorldSettings;
+		std::function<void(NetId, ByteWriter&)> WriteCurrentTrack;
+	};
+
+	enum class SyncState : uint8_t
+	{
+		Idle,
+		Syncing,
+		Ready
+	};
+
+	enum class SyncFailure : uint8_t
+	{
+		None,
+		Checksum,
+		MissingChunk,
+		Malformed,
+		Timeout
 	};
 
 	// Mix the replication protocol and the message id range into the game's content hash so mismatched builds are turned away.
@@ -64,7 +90,12 @@ namespace Dingo::Net
 				OwnerChanged,
 				OwnershipDenied,
 				// Host: a leaving slot's object came back to us; resume simulating it from its last applied value.
-				Reclaimed
+				Reclaimed,
+				// Client: the world is complete (Owner = the local slot, Initial = the game's settings bytes), then one Spawned per
+				// object and a TrackEntry per object that had a current track. Host: a joiner finished loading (Owner = its slot).
+				Synced,
+				// Client: the sync failed (Failure); the state is Idle and the game decides whether to Stop.
+				SyncFailed
 			};
 
 			Kind Type = Kind::Spawned;
@@ -72,6 +103,7 @@ namespace Dingo::Net
 			uint16_t ObjectKind = 0;
 			int Owner = HOST_SLOT;
 			std::vector<uint8_t> Initial;
+			SyncFailure Failure = SyncFailure::None;
 		};
 
 		explicit Replicator(Session& session, ReplicationParams params = {});
@@ -109,6 +141,14 @@ namespace Dingo::Net
 		std::vector<Event> TakeEvents();
 		std::vector<TrackEntry> TakeTracks();
 
+		// Host: Ready while connected, Idle otherwise. Client: Syncing from the welcome until the snapshot is applied (a late-join client
+		// sends no tracks and drops incoming ones until then), Ready after, Idle after a failure or without a session.
+		SyncState GetSyncState() const;
+		// Host: Idle for an empty seat, Syncing until the joiner's Done, then Ready.
+		SyncState SlotSyncState(int slot) const;
+		// Host: bytes still queued for that slot (its snapshot and the messages behind it).
+		size_t QueuedBytes(int slot) const;
+
 		uint64_t DroppedNotOwner() const { return m_DroppedNotOwner; }
 		uint64_t DroppedStaleOwner() const { return m_DroppedStaleOwner; }
 		uint64_t DroppedUnknown() const { return m_DroppedUnknown; }
@@ -121,6 +161,8 @@ namespace Dingo::Net
 		uint64_t TracksOverflowed() const { return m_TracksOverflowed; }
 		// SendTracks groups dropped, oldest first, because more than 64 were queued without an Update (logged once).
 		uint64_t OutgoingOverflowed() const { return m_OutgoingOverflowed; }
+		// Client: track entries received before Ready and dropped.
+		uint64_t DroppedSyncing() const { return m_DroppedSyncing; }
 
 	private:
 		enum Msg : uint8_t
@@ -132,6 +174,7 @@ namespace Dingo::Net
 			MsgOwnershipDenied,
 			MsgReleaseOwnership,
 			MsgTrackBatch,
+			MsgWorldState,
 			MsgCount
 		};
 
@@ -142,6 +185,38 @@ namespace Dingo::Net
 			uint8_t Gen = 0;
 			double LastChange = 0.0;
 			bool Releasing = false;
+			std::vector<uint8_t> Initial;
+		};
+
+		struct OutboxMessage
+		{
+			std::vector<uint8_t> Bytes;
+			Msg Type = MsgWorldState;
+			bool CountWhenSent = false;
+			bool IsEnd = false;
+		};
+
+		struct SnapshotEntry
+		{
+			uint16_t Kind = 0;
+			uint8_t Owner = 0;
+			uint8_t Gen = 0;
+			std::vector<uint8_t> Initial;
+			std::vector<uint8_t> Track;
+		};
+
+		struct Partial
+		{
+			bool Active = false;
+			uint32_t HostMs = 0;
+			uint16_t ObjectCount = 0;
+			uint16_t ChunkCount = 0;
+			uint32_t TotalBytes = 0;
+			std::vector<uint8_t> Settings;
+			uint16_t ChunksReceived = 0;
+			uint32_t BytesReceived = 0;
+			uint32_t Crc = 0;
+			std::map<NetId, SnapshotEntry> Entries;
 		};
 
 		struct WireEntry
@@ -173,11 +248,19 @@ namespace Dingo::Net
 		void Poll();
 		void ClearAll();
 		void Reclaim(int slot);
+		void StartSync(int slot);
+		void FreeSlot(int slot);
+		void ResetSync();
+		bool SendSlot(int slot, const std::vector<uint8_t>& bytes);
+		void DrainOutbox(int slot);
+		void BeginClientSync();
+		void FailSync(SyncFailure failure);
+		void PushSyncEvent(Event::Kind type, int owner, SyncFailure failure = SyncFailure::None, std::vector<uint8_t> initial = {});
 
 		uint8_t IdOf(Msg message) const { return static_cast<uint8_t>(m_Params.FirstMessageId + message); }
 		bool HasRemotePeers() const;
 		void SendTo(int slot, const std::vector<uint8_t>& bytes, Msg message);
-		void SendAll(const std::vector<uint8_t>& bytes, Msg message, Delivery delivery, int exceptSlot = -1);
+		void SendAll(const std::vector<uint8_t>& bytes, Msg message, int exceptSlot = -1);
 		std::vector<uint8_t> OwnerBody(Msg message, NetId id, const Object& object) const;
 		std::vector<uint8_t> Header(Msg message) const;
 		void PushEvent(Event::Kind type, NetId id, const Object& object, std::vector<uint8_t> initial = {});
@@ -192,6 +275,11 @@ namespace Dingo::Net
 		bool OnDenied(std::span<const uint8_t> body);
 		bool OnRelease(int slot, std::span<const uint8_t> body);
 		bool OnTrackBatch(int slot, std::span<const uint8_t> body);
+		bool OnWorldState(int slot, std::span<const uint8_t> body);
+		bool OnWorldBegin(std::span<const uint8_t> body);
+		bool OnWorldChunk(std::span<const uint8_t> body);
+		bool OnWorldEnd(std::span<const uint8_t> body);
+		bool OnWorldDone(int slot, std::span<const uint8_t> body);
 
 		struct RestampPacket
 		{
@@ -223,6 +311,15 @@ namespace Dingo::Net
 		std::set<NetId> m_Pending;
 		std::set<uint32_t> m_LoggedSkips;
 
+		SyncState m_SyncState = SyncState::Idle;
+		double m_SyncProgress = 0.0;
+		Partial m_Partial;
+		std::array<SyncState, MAX_SESSION_SLOTS> m_SlotSync{};
+		std::array<std::deque<OutboxMessage>, MAX_SESSION_SLOTS> m_Outbox{};
+		std::array<size_t, MAX_SESSION_SLOTS> m_OutboxBytes{};
+		std::array<bool, MAX_SESSION_SLOTS> m_EndPending{};
+		std::array<bool, MAX_SESSION_SLOTS> m_WarnedSend{};
+
 		std::vector<Event> m_Events;
 		std::vector<TrackEntry> m_Tracks;
 		std::vector<Group> m_Outgoing;
@@ -236,6 +333,7 @@ namespace Dingo::Net
 		uint64_t m_DroppedTimestamps = 0;
 		uint64_t m_TracksOverflowed = 0;
 		uint64_t m_OutgoingOverflowed = 0;
+		uint64_t m_DroppedSyncing = 0;
 		bool m_LoggedOutgoingOverflow = false;
 		bool m_HasHostMs = false;
 		int64_t m_HostMs = 0;

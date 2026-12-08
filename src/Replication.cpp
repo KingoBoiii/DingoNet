@@ -3,6 +3,7 @@
 #include "Internal/Log.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace Dingo::Net
@@ -41,6 +42,38 @@ namespace Dingo::Net
 				hash ^= (value >> (8 * i)) & 0xFFu;
 				hash *= 16777619u;
 			}
+		}
+
+		constexpr uint8_t k_PartBegin = 0;
+		constexpr uint8_t k_PartChunk = 1;
+		constexpr uint8_t k_PartEnd = 2;
+		constexpr uint8_t k_PartDone = 3;
+		constexpr size_t k_MaxFrameEntryBytes = 65000;
+		constexpr size_t k_MaxInitialBytes = k_MaxFrameEntryBytes;
+		constexpr uint32_t k_CrcInit = 0xFFFFFFFFu;
+
+		constexpr std::array<uint32_t, 256> k_CrcTable = []
+		{
+			std::array<uint32_t, 256> table{};
+			for (uint32_t i = 0; i < 256; i++)
+			{
+				uint32_t value = i;
+				for (int bit = 0; bit < 8; bit++)
+				{
+					value = (value & 1u) ? (0xEDB88320u ^ (value >> 1)) : (value >> 1);
+				}
+				table[i] = value;
+			}
+			return table;
+		}();
+
+		uint32_t CrcUpdate(uint32_t state, std::span<const uint8_t> data)
+		{
+			for (const uint8_t byte : data)
+			{
+				state = k_CrcTable[(state ^ byte) & 0xFFu] ^ (state >> 8);
+			}
+			return state;
 		}
 
 		void PutRaw(ByteWriter& writer, std::span<const uint8_t> data)
@@ -103,6 +136,8 @@ namespace Dingo::Net
 			[this](int slot, std::span<const uint8_t> body) { return OnRelease(slot, body); });
 		ok &= router.OnRaw(IdOf(MsgTrackBatch), Direction::Both, "TrackBatch",
 			[this](int slot, std::span<const uint8_t> body) { return OnTrackBatch(slot, body); });
+		ok &= router.OnRaw(IdOf(MsgWorldState), Direction::Both, "WorldState",
+			[this](int slot, std::span<const uint8_t> body) { return OnWorldState(slot, body); });
 		if (ok)
 		{
 			m_Router = &router;
@@ -117,30 +152,82 @@ namespace Dingo::Net
 			if (m_Seen)
 			{
 				ClearAll();
+				ResetSync();
 				m_Seen = false;
 			}
 			return;
 		}
 		const uint32_t serial = m_Session.SeatSerial(m_Session.LocalSlot());
 		const uint8_t epoch = m_Session.GetEpoch();
-		if (!m_Seen || serial != m_LocalSerial || epoch != m_Epoch)
+		const bool host = m_Session.IsHost();
+		const auto remember = [this]
 		{
-			ClearAll();
-			m_Seen = true;
-			m_LocalSerial = serial;
-			m_Epoch = epoch;
 			for (int slot = 0; slot < MAX_SESSION_SLOTS; slot++)
 			{
 				m_SlotSerial[static_cast<size_t>(slot)] = m_Session.SeatSerial(slot);
 				m_SlotTaken[static_cast<size_t>(slot)] = m_Session.SlotTaken(slot);
 				m_Clocks[static_cast<size_t>(slot)] = {};
 			}
-			return;
-		}
-		if (!m_Session.IsHost())
+		};
+		if (!m_Seen || serial != m_LocalSerial)
 		{
+			ClearAll();
+			ResetSync();
+			m_Seen = true;
+			m_LocalSerial = serial;
+			m_Epoch = epoch;
+			remember();
+			if (host)
+			{
+				for (int slot = 1; slot < m_Session.MaxSlots(); slot++)
+				{
+					if (m_Session.SlotTaken(slot))
+					{
+						StartSync(slot);
+					}
+				}
+			}
+			else
+			{
+				BeginClientSync();
+			}
 			return;
 		}
+		if (epoch != m_Epoch)
+		{
+			ClearAll();
+			m_Epoch = epoch;
+			if (host)
+			{
+				for (int slot = 1; slot < m_Session.MaxSlots(); slot++)
+				{
+					const size_t i = static_cast<size_t>(slot);
+					if (!m_Session.SlotTaken(slot))
+					{
+						FreeSlot(slot);
+					}
+					else if (m_Session.SeatSerial(slot) != m_SlotSerial[i] || m_SlotSync[i] != SyncState::Ready)
+					{
+						StartSync(slot);
+					}
+				}
+			}
+			else if (m_SyncState == SyncState::Syncing)
+			{
+				m_SyncProgress = m_Session.Now();
+			}
+			remember();
+			return;
+		}
+		if (!host)
+		{
+			if (m_SyncState == SyncState::Syncing && m_Session.Now() - m_SyncProgress > m_Params.SyncTimeout)
+			{
+				FailSync(SyncFailure::Timeout);
+			}
+			return;
+		}
+		std::vector<int> joined;
 		for (int slot = 1; slot < m_Session.MaxSlots(); slot++)
 		{
 			const size_t i = static_cast<size_t>(slot);
@@ -155,8 +242,17 @@ namespace Dingo::Net
 				{
 					m_Clocks[i] = {};
 				}
+				FreeSlot(slot);
 				Reclaim(slot);
+				if (taken)
+				{
+					joined.push_back(slot);
+				}
 			}
+		}
+		for (const int slot : joined)
+		{
+			StartSync(slot);
 		}
 	}
 
@@ -170,6 +266,192 @@ namespace Dingo::Net
 		m_Outgoing.clear();
 		m_Relay.clear();
 		m_HasHostMs = false;
+		m_Partial = {};
+		for (size_t i = 0; i < m_Outbox.size(); i++)
+		{
+			m_Outbox[i].clear();
+			m_OutboxBytes[i] = 0;
+		}
+	}
+
+	void Replicator::ResetSync()
+	{
+		m_SyncState = SyncState::Idle;
+		m_SlotSync.fill(SyncState::Idle);
+		m_EndPending.fill(false);
+	}
+
+	void Replicator::FreeSlot(int slot)
+	{
+		const size_t i = static_cast<size_t>(slot);
+		m_Outbox[i].clear();
+		m_OutboxBytes[i] = 0;
+		m_SlotSync[i] = SyncState::Idle;
+		m_EndPending[i] = false;
+		m_WarnedSend[i] = false;
+	}
+
+	void Replicator::BeginClientSync()
+	{
+		m_Partial = {};
+		m_SyncState = SyncState::Syncing;
+		m_SyncProgress = m_Session.Now();
+	}
+
+	void Replicator::FailSync(SyncFailure failure)
+	{
+		static constexpr const char* k_Names[] = { "none", "checksum", "missing chunk", "malformed", "timeout" };
+		Internal::LogWarn("replication: world sync failed ({})", k_Names[static_cast<size_t>(failure)]);
+		m_Partial = {};
+		m_SyncState = SyncState::Idle;
+		PushSyncEvent(Event::Kind::SyncFailed, m_Session.LocalSlot(), failure);
+	}
+
+	void Replicator::PushSyncEvent(Event::Kind type, int owner, SyncFailure failure, std::vector<uint8_t> initial)
+	{
+		Event event;
+		event.Type = type;
+		event.Owner = owner;
+		event.Failure = failure;
+		event.Initial = std::move(initial);
+		m_Events.push_back(std::move(event));
+	}
+
+	void Replicator::StartSync(int slot)
+	{
+		const size_t i = static_cast<size_t>(slot);
+		m_Outbox[i].clear();
+		m_OutboxBytes[i] = 0;
+		m_SlotSync[i] = SyncState::Syncing;
+		m_EndPending[i] = true;
+		m_WarnedSend[i] = false;
+
+		const size_t chunkLimit = (std::clamp<size_t>)(m_Params.ChunkBytes, 1, k_MaxFrameEntryBytes);
+		std::vector<std::vector<uint8_t>> chunks;
+		ByteWriter current;
+		uint32_t total = 0;
+		uint32_t crc = k_CrcInit;
+		const auto closeChunk = [&]
+		{
+			if (current.Size() == 0)
+			{
+				return;
+			}
+			crc = CrcUpdate(crc, current.Data());
+			total += static_cast<uint32_t>(current.Size());
+			chunks.push_back(current.Data());
+			current.Clear();
+		};
+		for (const auto& [id, object] : m_Objects)
+		{
+			ByteWriter entry;
+			entry.U16(id);
+			entry.U16(object.Kind);
+			entry.U8(static_cast<uint8_t>(object.Owner));
+			entry.U8(object.Gen);
+			entry.U16(static_cast<uint16_t>(object.Initial.size()));
+			PutRaw(entry, object.Initial);
+			ByteWriter track;
+			if (m_Params.WriteCurrentTrack)
+			{
+				m_Params.WriteCurrentTrack(id, track);
+			}
+			if (track.Size() > k_MaxEntryBytes)
+			{
+				if (m_LoggedSkips.insert((static_cast<uint32_t>(id) << 2) | 3u).second)
+				{
+					Internal::LogError("replication: current track of id {} is {} bytes, over the {} an entry holds; left out of the snapshot", id, track.Size(), k_MaxEntryBytes);
+				}
+				track.Clear();
+			}
+			entry.U8(static_cast<uint8_t>(track.Size()));
+			PutRaw(entry, track.Data());
+			if (current.Size() > 0 && current.Size() + entry.Size() > chunkLimit)
+			{
+				closeChunk();
+			}
+			PutRaw(current, entry.Data());
+		}
+		closeChunk();
+
+		const auto queue = [&](std::vector<uint8_t> bytes, bool isEnd)
+		{
+			m_OutboxBytes[i] += bytes.size();
+			m_Outbox[i].push_back({ std::move(bytes), MsgWorldState, true, isEnd });
+		};
+		ByteWriter begin;
+		begin.U8(IdOf(MsgWorldState));
+		begin.U8(k_PartBegin);
+		begin.U8(m_Session.GetEpoch());
+		begin.U32(ToMs(m_Session.Now()));
+		begin.U16(static_cast<uint16_t>(m_Objects.size()));
+		begin.U16(static_cast<uint16_t>(chunks.size()));
+		begin.U32(total);
+		if (m_Params.WriteWorldSettings)
+		{
+			ByteWriter settings;
+			m_Params.WriteWorldSettings(settings);
+			if (settings.Size() > k_MaxFrameEntryBytes)
+			{
+				Internal::LogError("replication: the world settings are {} bytes, over the {} a message holds; sent empty", settings.Size(), k_MaxFrameEntryBytes);
+			}
+			else
+			{
+				PutRaw(begin, settings.Data());
+			}
+		}
+		queue(begin.Data(), false);
+		for (size_t c = 0; c < chunks.size(); c++)
+		{
+			ByteWriter chunk;
+			chunk.U8(IdOf(MsgWorldState));
+			chunk.U8(k_PartChunk);
+			chunk.U16(static_cast<uint16_t>(c));
+			PutRaw(chunk, chunks[c]);
+			queue(chunk.Data(), false);
+		}
+		ByteWriter end;
+		end.U8(IdOf(MsgWorldState));
+		end.U8(k_PartEnd);
+		end.U16(static_cast<uint16_t>(chunks.size()));
+		end.U32(crc ^ 0xFFFFFFFFu);
+		queue(end.Data(), true);
+	}
+
+	void Replicator::DrainOutbox(int slot)
+	{
+		const size_t i = static_cast<size_t>(slot);
+		std::deque<OutboxMessage>& box = m_Outbox[i];
+		size_t sent = 0;
+		while (!box.empty())
+		{
+			OutboxMessage& message = box.front();
+			const size_t size = message.Bytes.size();
+			if (sent > 0 && sent + size > m_Params.WorldStateBytesPerUpdate)
+			{
+				break;
+			}
+			if (!m_Session.Send(slot, message.Bytes, Delivery::Reliable))
+			{
+				if (!m_WarnedSend[i])
+				{
+					m_WarnedSend[i] = true;
+					Internal::LogWarn("replication: send to slot {} failed; its {} queued bytes wait for the next Update", slot, m_OutboxBytes[i]);
+				}
+				return;
+			}
+			if (message.CountWhenSent && m_Router)
+			{
+				m_Router->NoteSent(IdOf(message.Type), size);
+			}
+			if (message.IsEnd)
+			{
+				m_EndPending[i] = false;
+			}
+			sent += size;
+			m_OutboxBytes[i] -= size;
+			box.pop_front();
+		}
 	}
 
 	void Replicator::Reclaim(int slot)
@@ -196,21 +478,52 @@ namespace Dingo::Net
 		return std::vector<uint8_t>(1, IdOf(message));
 	}
 
+	bool Replicator::SendSlot(int slot, const std::vector<uint8_t>& bytes)
+	{
+		const size_t i = static_cast<size_t>(slot);
+		if (m_SlotSync[i] == SyncState::Idle)
+		{
+			return false;
+		}
+		if (!m_Outbox[i].empty())
+		{
+			m_OutboxBytes[i] += bytes.size();
+			m_Outbox[i].push_back({ bytes, MsgWorldState, false, false });
+			return true;
+		}
+		return m_Session.Send(slot, bytes, Delivery::Reliable);
+	}
+
 	void Replicator::SendTo(int slot, const std::vector<uint8_t>& bytes, Msg message)
 	{
-		if (m_Session.Send(slot, bytes, Delivery::Reliable) && m_Router)
+		if (SendSlot(slot, bytes) && m_Router)
 		{
 			m_Router->NoteSent(IdOf(message), bytes.size());
 		}
 	}
 
-	void Replicator::SendAll(const std::vector<uint8_t>& bytes, Msg message, Delivery delivery, int exceptSlot)
+	void Replicator::SendAll(const std::vector<uint8_t>& bytes, Msg message, int exceptSlot)
 	{
 		if (!HasRemotePeers())
 		{
 			return;
 		}
-		if (m_Session.Broadcast(bytes, delivery, exceptSlot) > 0 && m_Router)
+		bool reached = false;
+		if (m_Session.IsHost())
+		{
+			for (int slot = 1; slot < m_Session.MaxSlots(); slot++)
+			{
+				if (slot != exceptSlot && m_Session.SlotTaken(slot) && SendSlot(slot, bytes))
+				{
+					reached = true;
+				}
+			}
+		}
+		else
+		{
+			reached = m_Session.Broadcast(bytes, Delivery::Reliable, exceptSlot) > 0;
+		}
+		if (reached && m_Router)
 		{
 			m_Router->NoteSent(IdOf(message), bytes.size());
 		}
@@ -255,6 +568,11 @@ namespace Dingo::Net
 			Internal::LogError("replication: Spawn for owner {}, which holds no seat", owner);
 			return NO_NET_ID;
 		}
+		if (initial.size() > k_MaxInitialBytes)
+		{
+			Internal::LogError("replication: Spawn with {} initial bytes, over the {} a snapshot entry holds", initial.size(), k_MaxInitialBytes);
+			return NO_NET_ID;
+		}
 		const double now = m_Session.Now();
 		NetId id = NO_NET_ID;
 		if (!m_Free.empty() && m_Free.front().second <= now)
@@ -276,6 +594,7 @@ namespace Dingo::Net
 		object.Kind = kind;
 		object.Owner = owner;
 		object.LastChange = now;
+		object.Initial.assign(initial.begin(), initial.end());
 		m_Objects[id] = object;
 
 		ByteWriter writer;
@@ -285,7 +604,7 @@ namespace Dingo::Net
 		writer.U8(static_cast<uint8_t>(owner));
 		writer.U8(object.Gen);
 		PutRaw(writer, initial);
-		SendAll(writer.Data(), MsgSpawn, Delivery::Reliable);
+		SendAll(writer.Data(), MsgSpawn);
 		PushEvent(Event::Kind::Spawned, id, object, std::vector<uint8_t>(initial.begin(), initial.end()));
 		return id;
 	}
@@ -310,7 +629,7 @@ namespace Dingo::Net
 		ByteWriter writer;
 		writer.U8(IdOf(MsgDespawn));
 		writer.U16(id);
-		SendAll(writer.Data(), MsgDespawn, Delivery::Reliable);
+		SendAll(writer.Data(), MsgDespawn);
 		PushEvent(Event::Kind::Despawned, id, object);
 	}
 
@@ -418,7 +737,7 @@ namespace Dingo::Net
 		object.Gen = static_cast<uint8_t>(object.Gen + 1);
 		object.LastChange = m_Session.Now();
 		object.Releasing = false;
-		SendAll(OwnerBody(MsgOwnerChanged, id, object), MsgOwnerChanged, Delivery::Reliable, exceptSlot);
+		SendAll(OwnerBody(MsgOwnerChanged, id, object), MsgOwnerChanged, exceptSlot);
 		PushEvent(Event::Kind::OwnerChanged, id, object);
 	}
 
@@ -771,6 +1090,14 @@ namespace Dingo::Net
 			return true;
 		}
 
+		if (m_SyncState != SyncState::Ready)
+		{
+			for (const ParsedGroup& parsed : groups)
+			{
+				m_DroppedSyncing += parsed.Entries.size();
+			}
+			return true;
+		}
 		for (ParsedGroup& parsed : groups)
 		{
 			const int64_t hostMs = UnwrapHostMs(parsed.SenderMs);
@@ -874,7 +1201,7 @@ namespace Dingo::Net
 	void Replicator::SendTracks(double time, std::span<const std::pair<NetId, std::span<const uint8_t>>> entries)
 	{
 		Poll();
-		if (!m_Session.Connected() || !HasRemotePeers())
+		if (!m_Session.Connected() || !HasRemotePeers() || (!m_Session.IsHost() && m_SyncState != SyncState::Ready))
 		{
 			return;
 		}
@@ -962,6 +1289,7 @@ namespace Dingo::Net
 			{
 				continue;
 			}
+			DrainOutbox(slot);
 			std::vector<const Group*> groups;
 			for (const Group& group : own)
 			{
@@ -979,6 +1307,259 @@ namespace Dingo::Net
 				SendPackets(slot, PackGroups(groups));
 			}
 		}
+	}
+
+	bool Replicator::OnWorldState(int slot, std::span<const uint8_t> body)
+	{
+		Poll();
+		if (body.empty())
+		{
+			return false;
+		}
+		const std::span<const uint8_t> rest = body.subspan(1);
+		switch (body[0])
+		{
+		case k_PartBegin:
+			return OnWorldBegin(rest);
+		case k_PartChunk:
+			return OnWorldChunk(rest);
+		case k_PartEnd:
+			return OnWorldEnd(rest);
+		case k_PartDone:
+			return OnWorldDone(slot, rest);
+		default:
+			return false;
+		}
+	}
+
+	bool Replicator::OnWorldBegin(std::span<const uint8_t> body)
+	{
+		if (m_Session.IsHost())
+		{
+			return false;
+		}
+		ByteReader reader(body);
+		const uint8_t epoch = reader.U8();
+		const uint32_t hostMs = reader.U32();
+		const uint16_t objectCount = reader.U16();
+		const uint16_t chunkCount = reader.U16();
+		const uint32_t totalBytes = reader.U32();
+		if (!reader.Ok() || (objectCount == 0) != (chunkCount == 0) || (chunkCount == 0) != (totalBytes == 0) || chunkCount > objectCount)
+		{
+			return false;
+		}
+		std::vector<uint8_t> settings;
+		settings.reserve(reader.Remaining());
+		while (reader.Remaining() > 0)
+		{
+			settings.push_back(reader.U8());
+		}
+		if (epoch != m_Session.GetEpoch())
+		{
+			return true;
+		}
+		m_Objects.clear();
+		m_Pending.clear();
+		m_Tracks.clear();
+		m_Partial = {};
+		m_Partial.Active = true;
+		m_Partial.HostMs = hostMs;
+		m_Partial.ObjectCount = objectCount;
+		m_Partial.ChunkCount = chunkCount;
+		m_Partial.TotalBytes = totalBytes;
+		m_Partial.Settings = std::move(settings);
+		m_Partial.Crc = k_CrcInit;
+		m_SyncState = SyncState::Syncing;
+		m_SyncProgress = m_Session.Now();
+		return true;
+	}
+
+	bool Replicator::OnWorldChunk(std::span<const uint8_t> body)
+	{
+		if (m_Session.IsHost())
+		{
+			return false;
+		}
+		if (!m_Partial.Active)
+		{
+			return true;
+		}
+		m_SyncProgress = m_Session.Now();
+		ByteReader head(body);
+		const uint16_t index = head.U16();
+		if (!head.Ok())
+		{
+			FailSync(SyncFailure::Malformed);
+			return false;
+		}
+		if (index != m_Partial.ChunksReceived)
+		{
+			FailSync(SyncFailure::MissingChunk);
+			return true;
+		}
+		const std::span<const uint8_t> raw = body.subspan(body.size() - head.Remaining());
+		if (m_Partial.ChunksReceived >= m_Partial.ChunkCount || raw.empty() || raw.size() > m_Partial.TotalBytes - m_Partial.BytesReceived)
+		{
+			FailSync(SyncFailure::Malformed);
+			return false;
+		}
+		ByteReader reader(raw);
+		while (reader.Remaining() > 0)
+		{
+			const NetId id = reader.U16();
+			SnapshotEntry entry;
+			entry.Kind = reader.U16();
+			entry.Owner = reader.U8();
+			entry.Gen = reader.U8();
+			const uint16_t initialLength = reader.U16();
+			if (!reader.Ok() || initialLength > reader.Remaining())
+			{
+				FailSync(SyncFailure::Malformed);
+				return false;
+			}
+			entry.Initial.reserve(initialLength);
+			for (uint16_t b = 0; b < initialLength; b++)
+			{
+				entry.Initial.push_back(reader.U8());
+			}
+			const uint8_t trackLength = reader.U8();
+			if (!reader.Ok() || trackLength > reader.Remaining())
+			{
+				FailSync(SyncFailure::Malformed);
+				return false;
+			}
+			entry.Track.reserve(trackLength);
+			for (uint8_t b = 0; b < trackLength; b++)
+			{
+				entry.Track.push_back(reader.U8());
+			}
+			if (id == NO_NET_ID || entry.Owner >= m_Session.MaxSlots() || m_Partial.Entries.size() >= m_Partial.ObjectCount ||
+				!m_Partial.Entries.emplace(id, std::move(entry)).second)
+			{
+				FailSync(SyncFailure::Malformed);
+				return false;
+			}
+		}
+		m_Partial.ChunksReceived++;
+		m_Partial.BytesReceived += static_cast<uint32_t>(raw.size());
+		m_Partial.Crc = CrcUpdate(m_Partial.Crc, raw);
+		return true;
+	}
+
+	bool Replicator::OnWorldEnd(std::span<const uint8_t> body)
+	{
+		if (m_Session.IsHost())
+		{
+			return false;
+		}
+		if (!m_Partial.Active)
+		{
+			return true;
+		}
+		ByteReader reader(body);
+		const uint16_t chunkCount = reader.U16();
+		const uint32_t crc = reader.U32();
+		if (!reader.Ok() || reader.Remaining() != 0 || chunkCount != m_Partial.ChunkCount)
+		{
+			FailSync(SyncFailure::Malformed);
+			return false;
+		}
+		if (m_Partial.ChunksReceived != chunkCount)
+		{
+			FailSync(SyncFailure::MissingChunk);
+			return true;
+		}
+		if (m_Partial.Entries.size() != m_Partial.ObjectCount || m_Partial.BytesReceived != m_Partial.TotalBytes)
+		{
+			FailSync(SyncFailure::Malformed);
+			return true;
+		}
+		if ((m_Partial.Crc ^ 0xFFFFFFFFu) != crc)
+		{
+			FailSync(SyncFailure::Checksum);
+			return true;
+		}
+
+		Partial snapshot = std::move(m_Partial);
+		m_Partial = {};
+		m_Objects.clear();
+		m_Pending.clear();
+		m_SyncState = SyncState::Ready;
+		PushSyncEvent(Event::Kind::Synced, m_Session.LocalSlot(), SyncFailure::None, std::move(snapshot.Settings));
+		const double now = m_Session.Now();
+		const int64_t hostMs = UnwrapHostMs(snapshot.HostMs);
+		for (auto& [id, entry] : snapshot.Entries)
+		{
+			Object object;
+			object.Kind = entry.Kind;
+			object.Owner = entry.Owner;
+			object.Gen = entry.Gen;
+			object.LastChange = now;
+			m_Objects[id] = object;
+			PushEvent(Event::Kind::Spawned, id, object, std::move(entry.Initial));
+			if (!entry.Track.empty())
+			{
+				QueueTrack(id, object.Owner, hostMs, entry.Track);
+			}
+		}
+		ByteWriter done;
+		done.U8(IdOf(MsgWorldState));
+		done.U8(k_PartDone);
+		if (m_Session.Send(HOST_SLOT, done.Data(), Delivery::Reliable))
+		{
+			if (m_Router)
+			{
+				m_Router->NoteSent(IdOf(MsgWorldState), done.Size());
+			}
+		}
+		else
+		{
+			Internal::LogWarn("replication: the Done for the world sync could not be sent");
+		}
+		return true;
+	}
+
+	bool Replicator::OnWorldDone(int slot, std::span<const uint8_t> body)
+	{
+		if (!m_Session.IsHost() || !body.empty())
+		{
+			return false;
+		}
+		if (slot <= HOST_SLOT || slot >= m_Session.MaxSlots())
+		{
+			return true;
+		}
+		const size_t i = static_cast<size_t>(slot);
+		if (m_SlotSync[i] != SyncState::Syncing || m_EndPending[i])
+		{
+			return true;
+		}
+		m_SlotSync[i] = SyncState::Ready;
+		PushSyncEvent(Event::Kind::Synced, slot);
+		return true;
+	}
+
+	SyncState Replicator::GetSyncState() const
+	{
+		if (!m_Session.Connected())
+		{
+			return SyncState::Idle;
+		}
+		return m_Session.IsHost() ? SyncState::Ready : m_SyncState;
+	}
+
+	SyncState Replicator::SlotSyncState(int slot) const
+	{
+		if (slot < 0 || slot >= MAX_SESSION_SLOTS || !m_Session.IsHost())
+		{
+			return SyncState::Idle;
+		}
+		return m_SlotSync[static_cast<size_t>(slot)];
+	}
+
+	size_t Replicator::QueuedBytes(int slot) const
+	{
+		return slot < 0 || slot >= MAX_SESSION_SLOTS ? 0 : m_OutboxBytes[static_cast<size_t>(slot)];
 	}
 
 	std::vector<Replicator::Event> Replicator::TakeEvents()

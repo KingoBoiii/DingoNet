@@ -1,22 +1,23 @@
 # Replication
 
-The replication core (`Replication.h`, `src/Replication.cpp`; issue #6, v0.4 phase 2): host-assigned ids, owner-authoritative ownership, track relay. Engine-free; the engine maps `NetId`s to its own ids.
+The replication core (`Replication.h`, `src/Replication.cpp`; issue #6, v0.4 phase 2; late join, issue #8, phase 4): host-assigned ids, owner-authoritative ownership, track relay, and a chunked world snapshot for a joiner. Engine-free; the engine maps `NetId`s to its own ids.
 
 ## API
 
-- `Replicator(Session&, ReplicationParams)`, then `Register(MessageRouter&)` (the router the game feeds from `Session::TakeMessages`; the session's own `SetRouter` should be the same one, so `Sent` counts). Not copyable: the handlers hold `this`, so the router must outlive the `Replicator`, whose destructor takes its seven handlers off the router again (`MessageRouter::Remove`).
+- `Replicator(Session&, ReplicationParams)`, then `Register(MessageRouter&)` (the router the game feeds from `Session::TakeMessages`; the session's own `SetRouter` should be the same one, so `Sent` counts). Not copyable: the handlers hold `this`, so the router must outlive the `Replicator`, whose destructor takes its eight handlers off the router again (`MessageRouter::Remove`).
 - Each frame: `Session::Update`, `router.Dispatch` per message, the game's simulation, `SendTracks`, then `Replicator::Update()` (the flush: it sends what `SendTracks` queued and, on the host, the relay), then `TakeEvents()` / `TakeTracks()`.
 - `Spawn(kind, owner = HOST_SLOT, initial)` (host only; a client gets an error and `NO_NET_ID`), `Despawn(id)` (host only; an unknown id is a warning), `RequestOwnership(id)`, `ReleaseOwnership(id)`, `OwnerOf(id)` (-1 if unknown), `Owns(id)`, `ShouldApply(id)`. The three getters only read: they show the state as of the last `Update` or other call, which is where the session is polled.
 - `SendTracks(time, entries)`: `time` is on `Session::Now()`; owned entries only. It sends nothing: it copies the surviving entries into one queued group (time, entries with their current `OwnerGen`), and the next `Update()` sends it, so call it before `Update` in the same frame. A not-owned entry, one over 255 bytes or one that fits no packet is skipped when queued, counted in `SkippedEntries()` and logged once per id and reason. A host with no seated clients queues nothing.
 - Counters: `DroppedNotOwner()`, `DroppedStaleOwner()`, `DroppedUnknown()`, `SkippedEntries()`, `DroppedReordered()`, `DroppedTimestamps()`, `TracksOverflowed()`, `OutgoingOverflowed()`. `OutgoingOverflowed()` counts `SendTracks` groups dropped, oldest first, when more than 64 are queued without an `Update` (logged once). `Stats(TrackBatch).Sent` counts one per recipient packet.
 - `TakeTracks` should run every frame: the queue holds 4096 entries, and past that the oldest quarter is dropped and counted.
 - `TrackEntry { Id, Owner, Time (host seconds), Data }`.
-- `ReplicationParams`: `FirstMessageId` (0xE0; at most 0xE8), `ReuseDelay` (5 s), `MinHold` (0.2 s), `AllowTransfer(slot, id, currentOwner)`.
-- `WithReplication(contentHash, params)` folds `k_ReplicationProtocol` (2) and `FirstMessageId` into the `ContentHash` (FNV-1a), so mismatched builds are turned away by the existing handshake check. Bump `k_ReplicationProtocol` whenever the messages below change.
+- Late join: `GetSyncState()` (`SyncState::Idle/Syncing/Ready`; a host is `Ready` while connected), host-side `SlotSyncState(slot)` and `QueuedBytes(slot)`, counter `DroppedSyncing()`, events `Synced` and `SyncFailed` (`Event::Failure`: `Checksum`, `MissingChunk`, `Malformed`, `Timeout`). See "Late join".
+- `ReplicationParams`: `FirstMessageId` (0xE0; at most 0xE8), `ReuseDelay` (5 s), `MinHold` (0.2 s), `AllowTransfer(slot, id, currentOwner)`, and for late join `ChunkBytes` (16 KB), `WorldStateBytesPerUpdate` (64 KB), `SyncTimeout` (15 s), `WriteWorldSettings(ByteWriter&)` and `WriteCurrentTrack(id, ByteWriter&)` (both host-side, both optional).
+- `WithReplication(contentHash, params)` folds `k_ReplicationProtocol` (3) and `FirstMessageId` into the `ContentHash` (FNV-1a), so mismatched builds are turned away by the existing handshake check. Bump `k_ReplicationProtocol` whenever the messages below change.
 
 ## Wire
 
-Ids `FirstMessageId + n`; `+7` is reserved for late join (#8). `Register` claims +0..+6 and fails, with an error and nothing registered, if one is taken or `FirstMessageId` is above 0xE8. Decoding is strict: a short or over-long body, a `TrackBatch` with `GroupCount` 0 or a group with `Count` 0, a NetId 0 or an owner past `MaxSlots` is `DroppedMalformed` on the router and changes nothing (no group of a malformed packet is applied).
+Ids `FirstMessageId + n`. `Register` claims +0..+7 and fails, with an error and nothing registered, if one is taken or `FirstMessageId` is above 0xE8. Decoding is strict: a short or over-long body, a `TrackBatch` with `GroupCount` 0 or a group with `Count` 0, a NetId 0 or an owner past `MaxSlots` is `DroppedMalformed` on the router and changes nothing (no group of a malformed packet is applied).
 
 | n | Message | Dir | Delivery | Body |
 |---|---|---|---|---|
@@ -27,6 +28,18 @@ Ids `FirstMessageId + n`; `+7` is reserved for late join (#8). `Register` claims
 | 4 | `OwnershipDenied` | `ToClients` (asker only) | `Reliable` | NetId, current Owner, OwnerGen |
 | 5 | `ReleaseOwnership` | `ToHost` | `Reliable` | NetId, OwnerGen |
 | 6 | `TrackBatch` | `Both` | `Unreliable` | GroupCount u8, per group: Time u32 ms, Count u8, per entry: NetId u16, OwnerGen u8, Length u8, bytes |
+| 7 | `WorldState` | `Both` | `Reliable` | Part u8, then the part's body (below) |
+
+`WorldState` parts (one id, because only +7 was free; #8's Tick and Seed are not in the core, a game puts them in its settings bytes):
+
+| Part | Dir | Body after the part byte |
+|---|---|---|
+| 0 `Begin` | host to joiner | Epoch u8, HostTime u32 ms, ObjectCount u16, ChunkCount u16, TotalBytes u32, settings bytes (the rest) |
+| 1 `Chunk` | host to joiner | Index u16, entries to the end: NetId u16, Kind u16, Owner u8, OwnerGen u8, InitialLength u16, initial bytes, TrackLength u8, track bytes |
+| 2 `End` | host to joiner | ChunkCount u16, Crc32 u32 |
+| 3 `Done` | joiner to host | empty |
+
+`TotalBytes` is the sum of the chunks' entry bytes; `Crc32` is CRC-32 IEEE (reflected, polynomial 0xEDB88320, init and final xor 0xFFFFFFFF) over all chunks' entry bytes in order. Entries are in NetId order; a chunk holds at most `ChunkBytes` entry bytes, except that an entry larger than that gets a chunk of its own (an entry is never split). An empty world is a `Begin` with zero counts and an `End`, no chunk. Internally every message is capped at 65000 bytes to stay under a 64 KB TCP frame: `Spawn` refuses initial bytes over 65000, `ChunkBytes` is clamped to 1..65000 when used, and `WriteWorldSettings` output over 65000 bytes logs an error and `Begin` goes out with empty settings. A current track over 255 bytes is left out of the snapshot (error logged once per id).
 
 ## Authority and ownership
 
@@ -53,6 +66,13 @@ Ids `FirstMessageId + n`; `+7` is reserved for late join (#8). `Register` claims
 
 `StartHost` on a `LoopbackTransport` with no client (`MaxSlots` 1 is fine): the host owns everything, events fire, nothing is sent.
 
-## Known limit until #8
+## Late join
 
-A client that joins after a `Spawn` never sees that object, and a track for an unknown id (its `Spawn` still in flight on another channel) is dropped and counted in `DroppedUnknown()`. Late join (`WorldState`, `SyncState`) is phase 4.
+- **Flow.** When the host's `Replicator` first sees a seat (a join, a rejoin or a first `Poll` with clients already seated) it snapshots the world at once into `Begin`, the `Chunk`s and `End`, and queues them in that slot's outbox. Each `Update` drains every slot's outbox up to `WorldStateBytesPerUpdate` bytes (at least one message, so a message larger than the budget still goes out), which keeps a big world under TCP's 64 KB frame and 4 MB send-queue caps. A client enters `Syncing` when it is welcomed.
+- **Ordering.** While a slot's outbox holds anything, every reliable replication message for it (`Spawn`, `Despawn`, `OwnerChanged`, `OwnershipDenied`) is appended behind it, so the joiner gets them after `End` in order and its view stays exact during churn. Once the outbox is empty, sends go out directly again. `Stats(...).Sent` counts such a queued reliable message when it is queued, and `Begin`/`Chunk`/`End` of a `WorldState` when they are sent. A failed send leaves the outbox as it is and drain retries on the next `Update` (one warning per sync). Tracks are unchanged (unreliable, sent to a syncing slot too).
+- **Client.** `Begin` (its epoch must equal the session's, else ignored) clears the world silently (a `Begin` only follows an epoch, when the client's world is already empty) and starts or restarts `Syncing` from any state. Chunks are decoded strictly and buffered; at `End` the chunk count, object count, byte total and CRC must all match, and then the world is applied in one batch: state `Ready`, events `Synced` (`Owner` = the local slot, `Initial` = the settings bytes, so the game loads them first), then one `Spawned` per object, and a `TrackEntry` (time = `Begin`'s HostTime) per object that had a track; then `Done` goes to the host. Until `Ready` the client's `SendTracks` queues nothing and incoming track entries are dropped and counted in `DroppedSyncing()`.
+- **Host.** `SlotSyncState(slot)` is `Syncing` from the snapshot until the joiner's `Done`, then `Ready` and a host-side `Synced` event (`Owner` = the slot); `Idle` for an empty seat. `QueuedBytes(slot)` is the outbox size. A leave frees both; a leave and a rejoin in one frame starts over with a new snapshot (the seat serial differs). `Done` exists because a client drops its queued messages on `Epoch`: an `End` that lands in the same `Session::Update` as a `BeginEpoch` is lost, and only the missing `Done` tells the host.
+- **Epochs.** On a change the host drops every outbox and restarts the sync of each seated slot whose `Done` it has not had (a snapshot of the new, usually empty world); a `Ready` slot stays ready. A client drops its partial snapshot; `Syncing` stays `Syncing`, `Ready` stays `Ready`, and a `Begin` while `Ready` or `Idle` starts a new sync, so a second `Synced` after an epoch race is expected.
+- **Timeout.** `SyncTimeout` counts from entering `Syncing` and restarts at every `WorldState` message (and on an epoch change), so a big world on a slow link is not cut off; no message for that long is `SyncFailed(Timeout)`.
+- **Failures.** `SyncFailed` carries `Event::Failure` and the state goes back to `Idle` with nothing applied: `Checksum` (CRC mismatch), `MissingChunk` (a chunk index or the chunk count does not follow), `Malformed` (a chunk or an `End` that does not decode, or a count or byte total that is off; the handler also reports it malformed to the router), `Timeout`. A chunk or `End` with no sync in progress is ignored, so one failure raises one event. The game decides whether to `Stop`. A host receiving `Begin`/`Chunk`/`End`, a client receiving `Done` or an unknown part is malformed.
+- **Known limits.** The budget does not see the transport's queue, so a link slower than `WorldStateBytesPerUpdate` times the update rate grows it (TCP drops the peer at 4 MB). The `Replicator` must be registered before the session starts, or the joiner's `Begin` finds no handler and times out. A host that calls `Update` rarely drains slowly (one budget per call).
