@@ -99,6 +99,10 @@ Checked against the SDK at `Headstone/vendor/steam/public` (`SteamNetworkingSock
    Steam lingers on its own thread, and `SteamAPI_Shutdown` right after `Close` can cut it short
    (documented). On `ClosedByPeer` / `ProblemDetectedLocally` the handle is freed with
    `CloseConnection` as the SDK requires.
+   *As built:* a host's `Close` may drop the unflushed reliable tail, because the SDK's
+   `CloseListenSocket` closes the connections accepted on it ungracefully. There is no drain state: for a
+   graceful shutdown a game `Disconnect`s its peers and keeps polling a few frames before `Close`. A
+   client's `Close` is unaffected.
 10. **Start-up**: `Listen`/`Connect` call `InitAuthentication()` and `InitRelayNetworkAccess()` so
     the first connect doesn't wait on certificates and relay pings. The client checks that the
     connected identity is the host it asked for.
@@ -108,6 +112,9 @@ Checked against the SDK at `Headstone/vendor/steam/public` (`SteamNetworkingSock
 12. **SDK pin**: `static_assert(std::string_view(STEAMNETWORKINGSOCKETS_INTERFACE_VERSION) ==
     "SteamNetworkingSockets012", "...tested with SteamNetworkingSockets012 (Steamworks SDK <x>)")`, the
     same for utils. Phase 4 records the SDK release behind these versions in `steam/README.md`.
+    *As built:* the SDK folder names no release, so the owner chose to pin by interface only: the
+    `static_assert` messages name the interface versions, and `steam/README.md` says any SDK with
+    those two interfaces works (tested binaries dated March 2026).
 
 ## Phase 1 — the fakes (~3 h, Sonnet)
 
@@ -176,6 +183,20 @@ Checked against the SDK at `Headstone/vendor/steam/public` (`SteamNetworkingSock
   (Headstone's app id, or Spacewar 480), with a session, a kick and a rejoin. #5's last acceptance
   item.
 - `VERSION` 0.5, README, `CHANGELOG.md`, As-built notes here; close #5; the owner publishes `v0.5.0`.
+
+**As built (2026-12-08):** phases 1-5 done.
+- The Opus review (`.claude/reviews/2026-12-08-v0.5-review.md`): F1 High, F2-F4 Low, N1-N5 nits, all fixed. A Sonnet review of the fixes found a double `CloseConnection`, the remote reading `Closed` instead of `Error`, and weak tests; all fixed.
+- Decisions taken without asking:
+  - `SteamSocketsParams::Clock` (null = `steady_clock`) drives the waits, so tests use a fake clock.
+  - `HostOnline`/`JoinOnline` fall back to UDP also when Steam is up but `Listen`/`Connect` returns null (one Warn).
+  - `HostOnline` has a trailing `udpAddress = "0.0.0.0"` parameter.
+  - `allowed` applies to the Steam path only; the UDP path has no admission test.
+  - A null `allowed` refuses every Steam connection at once, as `SteamTransport` does.
+  - Any refused reliable send ends the connection with `Error` on both ends; `SendBufferBytes` defaults to 4 MB.
+  - A never-connected client always gets `ConnectFailed`.
+  - A full pending queue reports "host is busy".
+- 61 Steam tests (`--steam-sdk`) and 290 core tests; Debug, Release and Distribution on Windows and Linux, plus the default build. No wire change: `k_SessionProtocol` 2, `k_ReplicationProtocol` 3.
+- Still manual, by the owner: two Steam accounts through the relay (#5's last acceptance item), then close #5 and publish `v0.5.0`.
 
 **Estimate:** about two days of agent time, one phase per session (phases 3 and 4 fit one).
 

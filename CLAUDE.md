@@ -25,8 +25,8 @@ src/                     Implementations
                          (ENet): the only place for winsock2.h, sys/socket.h, unistd.h, enet.h;
                          premake builds one socket file per system
 tests/                   DingoNet-Tests: own runner (TestFramework.h), one file per area
-  steam/                 DingoNet-SteamTests (only with --steam-sdk): SteamTransport on a fake Steam
-steam/                   SteamTransport source drop, shipped in the package
+  steam/                 DingoNet-SteamTests (only with --steam-sdk): the Steam transports on a fake Steam
+steam/                   Steam source drop (SteamTransport, SteamSocketsTransport, OnlineTransport), shipped in the package
 docs/                    API details per area: messages, transports, discovery, session, replication, mirror, pose, steam, tests
 scripts/windows/         Generate.bat, Build.bat, Test.bat, Package.bat
 scripts/linux/           Generate.sh, Build.sh, Test.sh, Package.sh
@@ -71,7 +71,7 @@ Do not write code comments unless absolutely necessary. A comment must earn its 
 - **Reason codes, not strings**: disconnect and reject reasons are enums; the game owns the text players read.
 - **Bytes** (`Bytes.h`): `ByteWriter`/`ByteReader`, little-endian, wire-identical to Headstone's (a golden-bytes test pins it; never change an encoding without a protocol bump). Quantizers: `Coord` (centimetres in an `int16`, ±327 m), `Angle16`/`Angle8` (wrapped to [0, 360)), `Unit8` (0–1); NaN encodes as 0. A reader fails for good on the first short read and returns zeros from then on: check `Ok()` once after decoding. It holds a span, so the bytes must outlive it.
 - **Messages and unreliable size cap** (`Messages.h`): typed game messages, a router and per-id stats; unreliable packets are capped at 1100 bytes. Details: `docs/messages.md`, read it before changing messages.
-- **Transports** (`Transport.h`): TCP, UDP (bundled ENet), loopback and the conditioner behind one `Transport` interface; `Delivery::UnreliableSequenced`. Details: `docs/transports.md`, read it before changing a transport.
+- **Transports** (`Transport.h`): TCP, UDP (bundled ENet), loopback, the conditioner and the Steam source drop (`SteamTransport`, `SteamSocketsTransport`, `HostOnline`/`JoinOnline`) behind one `Transport` interface; `Delivery::UnreliableSequenced`. Details: `docs/transports.md`, read it before changing a transport.
 - **LAN discovery** (`LanDiscovery.h`): `LanHost` answers and `LanBrowser` lists hosts over raw UDP, query/response, no broadcast beacon. Details: `docs/discovery.md`, read it before changing discovery.
 - **Session** (`Session.h`): handshake, seats, events, pings, timeouts and epochs over a `Transport`. Details: `docs/session.md`, read it before changing the session or its wire.
 - **Replication** (`Replication.h`): `Replicator` gives host-assigned `NetId`s, owner-authoritative ownership (`OwnerGen`), track relay restamped into host time, reclaim on leave and clearing on epochs, over a `Session` and its router (eight game-range ids from `FirstMessageId`; `WithReplication` folds the protocol into the `ContentHash`). Details: `docs/replication.md`, read it before changing replication.
@@ -110,6 +110,7 @@ See `.claude/plans/2026-10-12-dingonet-plan.md` ("Versions").
 - **v0.2.0 Structure**: message registry, session epochs, `Mirror.h`; reviews fixed.
 - **v0.3.0 UDP**: ENet 1.3.18 bundled, `UdpTransport` and `Delivery::UnreliableSequenced` (`docs/transports.md`), LAN discovery (`docs/discovery.md`); the Opus review (`.claude/reviews/2026-10-27-v0.3-review.md`, F1-F8) is fixed. `k_SessionProtocol` stays 2. Open Low findings 2, 5 and 6 of the phase 2 diff review are known (see the plan's As-built notes).
 - **v0.4.0 Generic core**: extension points (`TransportDecorator`, `Capabilities`, the transport contract, a shipped conformance kit), engine-free replication (#6), poses (#7) and late join (#8); `k_ReplicationProtocol` 3, `k_SessionProtocol` stays 2. The Opus review (`.claude/reviews/2026-12-08-v0.4-review.md`, F1-F5, R1-R3) is fixed.
+- **v0.5.0 Steam sockets**: `SteamSocketsTransport` over `ISteamNetworkingSockets` (#5) and `OnlineTransport` (Steam with UDP fallback) in the `steam/` source drop, tested on a fake Steam (61 Steam tests); `k_SessionProtocol` stays 2, `k_ReplicationProtocol` stays 3. The Opus review (`.claude/reviews/2026-12-08-v0.5-review.md`, F1-F4, N1-N5) and the review of its fixes are fixed.
 - **v1.0 Module**: the engine's networking module, built in the DingoEngine repo on the vendored package, listed under the engine roadmap's Modules.
 
 ## Workflow

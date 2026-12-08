@@ -1,4 +1,5 @@
 #include "SteamTransport.h"
+#include "SteamEndReason.h"
 
 #include <DingoNet/Session.h>
 
@@ -39,33 +40,6 @@ namespace Dingo::Net
 			SteamNetworkingIdentity identity;
 			identity.SetSteamID64(steamId);
 			return identity;
-		}
-
-		DisconnectReason MapEndReason(int reason)
-		{
-			switch (reason)
-			{
-			case k_ESteamNetConnectionEnd_Remote_Timeout:
-			case k_ESteamNetConnectionEnd_Misc_Timeout:
-				return DisconnectReason::TimedOut;
-			case k_ESteamNetConnectionEnd_Misc_PeerSentNoConnection:
-				return DisconnectReason::Reset;
-			case k_ESteamNetConnectionEnd_Misc_InternalError:
-				return DisconnectReason::Error;
-			case k_ESteamNetConnectionEnd_Misc_SteamConnectivity:
-			case k_ESteamNetConnectionEnd_Misc_NoRelaySessionsToClient:
-			case k_ESteamNetConnectionEnd_Misc_P2P_Rendezvous:
-			case k_ESteamNetConnectionEnd_Misc_P2P_NAT_Firewall:
-				return DisconnectReason::ConnectFailed;
-			default:
-				break;
-			}
-			if (reason >= k_ESteamNetConnectionEnd_App_Min && reason <= k_ESteamNetConnectionEnd_App_Max)
-				return DisconnectReason::Closed;
-			if ((reason >= k_ESteamNetConnectionEnd_Local_Min && reason <= k_ESteamNetConnectionEnd_Local_Max)
-			 || (reason >= k_ESteamNetConnectionEnd_Remote_Min && reason <= k_ESteamNetConnectionEnd_Remote_Max))
-				return DisconnectReason::ConnectFailed;
-			return DisconnectReason::Reset;
 		}
 	}
 
@@ -174,7 +148,7 @@ namespace Dingo::Net
 		PeerEvent event;
 		event.Type = PeerEvent::Kind::Disconnected;
 		event.Peer = who;
-		event.Reason = MapEndReason(failed->m_info.m_eEndReason);
+		event.Reason = Internal::MapEndReason(failed->m_info.m_eEndReason);
 		event.Detail = std::format("STEAM {}: {}", static_cast<int>(failed->m_info.m_eEndReason), failed->m_info.m_szEndDebug);
 		Pending.push_back(std::move(event));
 	}
