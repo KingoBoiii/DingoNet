@@ -80,7 +80,7 @@ Do not write code comments unless absolutely necessary. A comment must earn its 
 
 ## Tests
 
-`DingoNet-Tests` uses its own runner (`tests/TestFramework.h`): `TEST(name)` registers a case, `CHECK(cond)` records a failure with file and line, and `main` prints `PASS`/`FAIL` per case and a summary, exiting non-zero on any failure. The whole run (290 tests) takes about 33 s on Windows Debug and 23-34 s on Linux, mostly the UDP tests (real timeouts and retransmits); a test that adds more than a second needs a reason. Rigs, per-file coverage and the cross-OS check (`--tcp-host`/`--tcp-client`): `docs/tests.md`.
+`DingoNet-Tests` uses its own runner (`tests/TestFramework.h`): `TEST(name)` registers a case, `CHECK(cond)` records a failure with file and line, and `main` prints `PASS`/`FAIL` per case and a summary, exiting non-zero on any failure. The whole run (300 tests) takes about 33 s on Windows Debug and 23-34 s on Linux, mostly the UDP tests (real timeouts and retransmits); a test that adds more than a second needs a reason. Rigs, per-file coverage and the cross-OS check (`--tcp-host`/`--tcp-client`): `docs/tests.md`.
 
 ## Third-party vendors
 
@@ -111,6 +111,7 @@ See `.claude/plans/2026-10-12-dingonet-plan.md` ("Versions").
 - **v0.3.0 UDP**: ENet 1.3.18 bundled, `UdpTransport` and `Delivery::UnreliableSequenced` (`docs/transports.md`), LAN discovery (`docs/discovery.md`); the Opus review (`.claude/reviews/2026-10-27-v0.3-review.md`, F1-F8) is fixed. `k_SessionProtocol` stays 2. Open Low findings 2, 5 and 6 of the phase 2 diff review are known (see the plan's As-built notes).
 - **v0.4.0 Generic core**: extension points (`TransportDecorator`, `Capabilities`, the transport contract, a shipped conformance kit), engine-free replication (#6), poses (#7) and late join (#8); `k_ReplicationProtocol` 3, `k_SessionProtocol` stays 2. The Opus review (`.claude/reviews/2026-12-08-v0.4-review.md`, F1-F5, R1-R3) is fixed.
 - **v0.5.0 Steam sockets**: `SteamSocketsTransport` over `ISteamNetworkingSockets` (#5) and `OnlineTransport` (Steam with UDP fallback) in the `steam/` source drop, tested on a fake Steam (61 Steam tests); `k_SessionProtocol` stays 2, `k_ReplicationProtocol` stays 3. The Opus review (`.claude/reviews/2026-12-08-v0.5-review.md`, F1-F4, N1-N5) and the review of its fixes are fixed.
+- **v0.6.0 Late-join state**: `Replicator::SetState` (#28), `SendOrdered`/`BroadcastOrdered` delivered as `Ordered` events after the snapshot (#29), world settings in pieces up to `MaxWorldSettingsBytes` (#30); `k_ReplicationProtocol` 4, `k_SessionProtocol` stays 2. The Opus review (`.claude/reviews/2026-12-09-v0.6-review.md`, F1-F3 and nits) is fixed.
 - **v1.0 Module**: the engine's networking module, built in the DingoEngine repo on the vendored package, listed under the engine roadmap's Modules.
 
 ## Workflow

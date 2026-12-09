@@ -62,6 +62,11 @@ namespace Dingo::Net
 		constexpr uint8_t k_PartChunk = 1;
 		constexpr uint8_t k_PartEnd = 2;
 		constexpr uint8_t k_PartDone = 3;
+		constexpr uint8_t k_PartSettings = 4;
+		constexpr uint8_t k_PartState = 5;
+		constexpr uint8_t k_PartOrdered = 6;
+		constexpr size_t k_OrderedHeaderBytes = 2;
+		constexpr size_t k_MaxPieces = 0xFFFF;
 		constexpr size_t k_MaxFrameEntryBytes = 65000;
 		constexpr size_t k_MaxInitialBytes = k_MaxFrameEntryBytes;
 		constexpr uint32_t k_CrcInit = 0xFFFFFFFFu;
@@ -355,11 +360,30 @@ namespace Dingo::Net
 		m_SyncTimedOut[i] = false;
 
 		const size_t budget = ReliableBudget(m_Session);
-		const size_t chunkLimit = (std::clamp<size_t>)(m_Params.ChunkBytes, 1, (std::min)(k_MaxFrameEntryBytes, budget));
+		const size_t pieceMax = (std::min)(k_MaxFrameEntryBytes, budget);
+		const size_t chunkLimit = (std::clamp<size_t>)(m_Params.ChunkBytes, 1, pieceMax);
+
+		std::vector<uint8_t> settings;
+		if (m_Params.WriteWorldSettings)
+		{
+			ByteWriter writer;
+			m_Params.WriteWorldSettings(writer);
+			const size_t settingsLimit = (std::min)({ m_Params.MaxWorldSettingsBytes, size_t{ 0xFFFFFFFFu }, pieceMax * k_MaxPieces });
+			if (writer.Size() > settingsLimit)
+			{
+				Internal::LogError("replication: the world settings are {} bytes, over the {} a snapshot holds; sent empty", writer.Size(), settingsLimit);
+			}
+			else
+			{
+				settings = writer.Data();
+			}
+		}
+		const size_t pieceBytes = (std::max)(chunkLimit, (settings.size() + k_MaxPieces - 1) / k_MaxPieces);
+
 		std::vector<std::vector<uint8_t>> chunks;
 		ByteWriter current;
 		uint32_t total = 0;
-		uint32_t crc = k_CrcInit;
+		uint32_t crc = CrcUpdate(k_CrcInit, settings);
 		const auto closeChunk = [&]
 		{
 			if (current.Size() == 0)
@@ -416,21 +440,17 @@ namespace Dingo::Net
 		begin.U16(static_cast<uint16_t>(m_Objects.size()));
 		begin.U16(static_cast<uint16_t>(chunks.size()));
 		begin.U32(total);
-		if (m_Params.WriteWorldSettings)
-		{
-			ByteWriter settings;
-			m_Params.WriteWorldSettings(settings);
-			const size_t settingsLimit = (std::min)(k_MaxFrameEntryBytes, SaturatingSub(budget, 16));
-			if (settings.Size() > settingsLimit)
-			{
-				Internal::LogError("replication: the world settings are {} bytes, over the {} a message holds; sent empty", settings.Size(), settingsLimit);
-			}
-			else
-			{
-				PutRaw(begin, settings.Data());
-			}
-		}
+		begin.U32(static_cast<uint32_t>(settings.size()));
 		queue(begin.Data(), false);
+		for (size_t offset = 0, index = 0; offset < settings.size(); offset += pieceBytes, index++)
+		{
+			ByteWriter piece;
+			piece.U8(IdOf(MsgWorldState));
+			piece.U8(k_PartSettings);
+			piece.U16(static_cast<uint16_t>(index));
+			PutRaw(piece, std::span<const uint8_t>(settings).subspan(offset, (std::min)(pieceBytes, settings.size() - offset)));
+			queue(piece.Data(), false);
+		}
 		for (size_t c = 0; c < chunks.size(); c++)
 		{
 			ByteWriter chunk;
@@ -602,7 +622,7 @@ namespace Dingo::Net
 			Internal::LogError("replication: Spawn for owner {}, which holds no seat", owner);
 			return NO_NET_ID;
 		}
-		const size_t initialLimit = (std::min)(k_MaxInitialBytes, SaturatingSub(ReliableBudget(m_Session), k_SnapshotEntryOverheadBytes));
+		const size_t initialLimit = StateLimit();
 		if (initial.size() > initialLimit)
 		{
 			Internal::LogError("replication: Spawn with {} initial bytes, over the {} a snapshot entry holds", initial.size(), initialLimit);
@@ -776,6 +796,187 @@ namespace Dingo::Net
 	{
 		const auto it = m_Objects.find(id);
 		return it == m_Objects.end() ? -1 : it->second.Owner;
+	}
+
+	size_t Replicator::StateLimit() const
+	{
+		return (std::min)(k_MaxInitialBytes, SaturatingSub(ReliableBudget(m_Session), k_SnapshotEntryOverheadBytes));
+	}
+
+	bool Replicator::SetState(NetId id, std::span<const uint8_t> state)
+	{
+		Poll();
+		if (!m_Session.Connected())
+		{
+			Internal::LogError("replication: SetState({}) with no active session", id);
+			return false;
+		}
+		const auto it = m_Objects.find(id);
+		if (it == m_Objects.end())
+		{
+			Internal::LogWarn("replication: SetState of unknown id {}", id);
+			return false;
+		}
+		if (state.size() > StateLimit())
+		{
+			Internal::LogError("replication: SetState({}) with {} bytes, over the {} a snapshot entry holds", id, state.size(), StateLimit());
+			return false;
+		}
+		Object& object = it->second;
+		if (!Owns(id))
+		{
+			Internal::LogWarn("replication: SetState({}) by a peer that does not own it; ignored", id);
+			return false;
+		}
+		if (m_Session.IsHost())
+		{
+			object.Initial.assign(state.begin(), state.end());
+			ForwardState(id, object, -1);
+			return true;
+		}
+		ByteWriter writer;
+		writer.U8(IdOf(MsgWorldState));
+		writer.U8(k_PartState);
+		writer.U16(id);
+		writer.U8(object.Gen);
+		PutRaw(writer, state);
+		if (!m_Session.Send(HOST_SLOT, writer.Data(), Delivery::Reliable))
+		{
+			Internal::LogWarn("replication: SetState({}) could not be sent to the host", id);
+			return false;
+		}
+		if (m_Router)
+		{
+			m_Router->NoteSent(IdOf(MsgWorldState), writer.Size());
+		}
+		return true;
+	}
+
+	void Replicator::ForwardState(NetId id, const Object& object, int exceptSlot)
+	{
+		ByteWriter writer;
+		writer.U8(IdOf(MsgWorldState));
+		writer.U8(k_PartState);
+		writer.U16(id);
+		writer.U8(object.Gen);
+		PutRaw(writer, object.Initial);
+		bool reached = false;
+		for (int slot = 1; slot < m_Session.MaxSlots(); slot++)
+		{
+			if (!m_Session.SlotTaken(slot))
+			{
+				continue;
+			}
+			// A newer state supersedes a queued one: a client owner cannot grow a stalled joiner's outbox without bound, and the
+			// sender itself must not get an older state after its own write.
+			const size_t i = static_cast<size_t>(slot);
+			std::deque<OutboxMessage>& box = m_Outbox[i];
+			const auto stale = std::find_if(box.begin(), box.end(), [id](const OutboxMessage& message) { return message.StateOf == id; });
+			const bool replaced = stale != box.end();
+			if (replaced)
+			{
+				m_OutboxBytes[i] -= stale->Bytes.size();
+				box.erase(stale);
+			}
+			if (slot == exceptSlot || (!m_Params.BroadcastState && m_SlotSync[i] != SyncState::Syncing))
+			{
+				continue;
+			}
+			if (!box.empty())
+			{
+				m_OutboxBytes[i] += writer.Size();
+				box.push_back({ writer.Data(), MsgWorldState, false, false, id });
+				reached |= !replaced;
+				continue;
+			}
+			reached |= SendSlot(slot, writer.Data());
+		}
+		if (reached && m_Router)
+		{
+			m_Router->NoteSent(IdOf(MsgWorldState), writer.Size());
+		}
+	}
+
+	bool Replicator::OrderedAllowed(std::span<const uint8_t> message) const
+	{
+		if (!m_Session.Connected() || !m_Session.IsHost())
+		{
+			Internal::LogError("replication: only a connected host sends ordered messages");
+			return false;
+		}
+		if (message.empty())
+		{
+			Internal::LogError("replication: an ordered message needs an id byte");
+			return false;
+		}
+		const uint8_t id = message[0];
+		if (IsSessionMessage(id) || (id >= m_Params.FirstMessageId && id < IdOf(MsgCount)))
+		{
+			Internal::LogError("replication: message id 0x{:02X} belongs to the session or the Replicator; not sent", id);
+			return false;
+		}
+		if (message.size() > OrderedLimit())
+		{
+			Internal::LogError("replication: ordered message 0x{:02X} is {} bytes, over the {} the transport holds; not sent", id, message.size(),
+				OrderedLimit());
+			return false;
+		}
+		return true;
+	}
+
+	size_t Replicator::OrderedLimit() const
+	{
+		return SaturatingSub(ReliableBudget(m_Session), k_OrderedHeaderBytes);
+	}
+
+	std::vector<uint8_t> Replicator::WrapOrdered(std::span<const uint8_t> message) const
+	{
+		ByteWriter writer;
+		writer.U8(IdOf(MsgWorldState));
+		writer.U8(k_PartOrdered);
+		PutRaw(writer, message);
+		return writer.Data();
+	}
+
+	bool Replicator::SendOrdered(int slot, std::span<const uint8_t> message)
+	{
+		Poll();
+		if (!OrderedAllowed(message) || slot <= HOST_SLOT || slot >= m_Session.MaxSlots() || !m_Session.SlotTaken(slot))
+		{
+			return false;
+		}
+		if (!SendSlot(slot, WrapOrdered(message)))
+		{
+			return false;
+		}
+		if (m_Router)
+		{
+			m_Router->NoteSent(message[0], message.size());
+		}
+		return true;
+	}
+
+	int Replicator::BroadcastOrdered(std::span<const uint8_t> message, int exceptSlot)
+	{
+		Poll();
+		if (!OrderedAllowed(message))
+		{
+			return 0;
+		}
+		const std::vector<uint8_t> bytes = WrapOrdered(message);
+		int reached = 0;
+		for (int slot = 1; slot < m_Session.MaxSlots(); slot++)
+		{
+			if (slot != exceptSlot && m_Session.SlotTaken(slot) && SendSlot(slot, bytes))
+			{
+				reached++;
+			}
+		}
+		if (reached > 0 && m_Router)
+		{
+			m_Router->NoteSent(message[0], message.size());
+		}
+		return reached;
 	}
 
 	bool Replicator::Owns(NetId id) const
@@ -1389,6 +1590,12 @@ namespace Dingo::Net
 			return OnWorldEnd(rest);
 		case k_PartDone:
 			return OnWorldDone(slot, rest);
+		case k_PartSettings:
+			return OnWorldSettings(rest);
+		case k_PartState:
+			return OnState(slot, rest);
+		case k_PartOrdered:
+			return OnOrdered(rest);
 		default:
 			return false;
 		}
@@ -1406,15 +1613,11 @@ namespace Dingo::Net
 		const uint16_t objectCount = reader.U16();
 		const uint16_t chunkCount = reader.U16();
 		const uint32_t totalBytes = reader.U32();
-		if (!reader.Ok() || (objectCount == 0) != (chunkCount == 0) || (chunkCount == 0) != (totalBytes == 0) || chunkCount > objectCount)
+		const uint32_t settingsBytes = reader.U32();
+		if (!reader.Ok() || reader.Remaining() != 0 || (objectCount == 0) != (chunkCount == 0) || (chunkCount == 0) != (totalBytes == 0) ||
+			chunkCount > objectCount)
 		{
 			return false;
-		}
-		std::vector<uint8_t> settings;
-		settings.reserve(reader.Remaining());
-		while (reader.Remaining() > 0)
-		{
-			settings.push_back(reader.U8());
 		}
 		if (epoch != m_Session.GetEpoch())
 		{
@@ -1429,10 +1632,128 @@ namespace Dingo::Net
 		m_Partial.ObjectCount = objectCount;
 		m_Partial.ChunkCount = chunkCount;
 		m_Partial.TotalBytes = totalBytes;
-		m_Partial.Settings = std::move(settings);
+		m_Partial.SettingsBytes = settingsBytes;
 		m_Partial.Crc = k_CrcInit;
 		m_SyncState = SyncState::Syncing;
 		m_SyncProgress = m_Session.Now();
+		if (settingsBytes > m_Params.MaxWorldSettingsBytes)
+		{
+			Internal::LogError("replication: the host's world settings are {} bytes, over MaxWorldSettingsBytes ({})", settingsBytes,
+				m_Params.MaxWorldSettingsBytes);
+			FailSync(SyncFailure::Malformed);
+			return false;
+		}
+		m_Partial.Settings.reserve((std::min)(static_cast<size_t>(settingsBytes), k_MaxFrameEntryBytes));
+		return true;
+	}
+
+	bool Replicator::SettingsComplete()
+	{
+		if (m_Partial.Settings.size() == m_Partial.SettingsBytes)
+		{
+			return true;
+		}
+		FailSync(SyncFailure::MissingChunk);
+		return false;
+	}
+
+	bool Replicator::OnWorldSettings(std::span<const uint8_t> body)
+	{
+		if (m_Session.IsHost())
+		{
+			return false;
+		}
+		if (!m_Partial.Active)
+		{
+			return true;
+		}
+		m_SyncProgress = m_Session.Now();
+		ByteReader head(body);
+		const uint16_t index = head.U16();
+		if (!head.Ok())
+		{
+			FailSync(SyncFailure::Malformed);
+			return false;
+		}
+		if (index != m_Partial.SettingsReceived)
+		{
+			FailSync(SyncFailure::MissingChunk);
+			return true;
+		}
+		const std::span<const uint8_t> raw = body.subspan(body.size() - head.Remaining());
+		if (raw.empty() || raw.size() > m_Partial.SettingsBytes - m_Partial.Settings.size())
+		{
+			FailSync(SyncFailure::Malformed);
+			return false;
+		}
+		m_Partial.Settings.insert(m_Partial.Settings.end(), raw.begin(), raw.end());
+		m_Partial.SettingsReceived++;
+		m_Partial.Crc = CrcUpdate(m_Partial.Crc, raw);
+		return true;
+	}
+
+	bool Replicator::OnState(int slot, std::span<const uint8_t> body)
+	{
+		ByteReader reader(body);
+		const NetId id = reader.U16();
+		const uint8_t gen = reader.U8();
+		if (!reader.Ok() || id == NO_NET_ID || reader.Remaining() > StateLimit())
+		{
+			return false;
+		}
+		const std::span<const uint8_t> state = body.subspan(3);
+		const auto it = m_Objects.find(id);
+		if (m_Session.IsHost())
+		{
+			if (slot <= HOST_SLOT || slot >= m_Session.MaxSlots())
+			{
+				return true;
+			}
+			if (it == m_Objects.end())
+			{
+				m_DroppedUnknown++;
+				return true;
+			}
+			Object& object = it->second;
+			if (gen != object.Gen)
+			{
+				m_DroppedStaleOwner++;
+				return true;
+			}
+			if (object.Owner != slot)
+			{
+				m_DroppedNotOwner++;
+				return true;
+			}
+			object.Initial.assign(state.begin(), state.end());
+			ForwardState(id, object, slot);
+			PushEvent(Event::Kind::StateChanged, id, object, std::vector<uint8_t>(state.begin(), state.end()));
+			return true;
+		}
+		if (m_SyncState != SyncState::Ready || it == m_Objects.end())
+		{
+			return true;
+		}
+		PushEvent(Event::Kind::StateChanged, id, it->second, std::vector<uint8_t>(state.begin(), state.end()));
+		return true;
+	}
+
+	bool Replicator::OnOrdered(std::span<const uint8_t> body)
+	{
+		if (m_Session.IsHost() || body.empty() || IsSessionMessage(body[0]) || (body[0] >= m_Params.FirstMessageId && body[0] < IdOf(MsgCount)))
+		{
+			return false;
+		}
+		if (m_SyncState != SyncState::Ready)
+		{
+			m_DroppedOrdered++;
+			return true;
+		}
+		Event event;
+		event.Type = Event::Kind::Ordered;
+		event.Owner = HOST_SLOT;
+		event.Initial.assign(body.begin(), body.end());
+		m_Events.push_back(std::move(event));
 		return true;
 	}
 
@@ -1447,6 +1768,10 @@ namespace Dingo::Net
 			return true;
 		}
 		m_SyncProgress = m_Session.Now();
+		if (!SettingsComplete())
+		{
+			return true;
+		}
 		ByteReader head(body);
 		const uint16_t index = head.U16();
 		if (!head.Ok())
@@ -1525,6 +1850,10 @@ namespace Dingo::Net
 		{
 			FailSync(SyncFailure::Malformed);
 			return false;
+		}
+		if (!SettingsComplete())
+		{
+			return true;
 		}
 		if (m_Partial.ChunksReceived != chunkCount)
 		{
