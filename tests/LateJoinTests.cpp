@@ -1480,44 +1480,155 @@ TEST(LateJoinAStaleOrForeignStateIsDroppedOnTheHost)
 	CHECK(rig.Host->Count(EK::StateChanged) == 1);
 }
 
-TEST(LateJoinOrderedMessagesReachAJoinerAfterItsSnapshot)
+namespace
+{
+
+	struct Delta
+	{
+		static constexpr uint8_t Id = GAME_ID;
+		static constexpr Direction Dir = Direction::ToClients;
+		static constexpr Delivery Send = Delivery::Reliable;
+
+		NetId Target = NO_NET_ID;
+
+		void Write(ByteWriter& w) const { w.U16(Target); }
+
+		bool Read(ByteReader& r)
+		{
+			Target = r.U16();
+			return r.Ok();
+		}
+	};
+
+	struct Game
+	{
+		explicit Game(Node& node) : Self(node)
+		{
+			node.Router.On<Delta>([this](int, const Delta& delta) { Deltas.emplace_back(delta.Target, Entities.contains(delta.Target)); });
+		}
+
+		void Replay()
+		{
+			for (const Replicator::Event& e : Self.Events)
+			{
+				if (e.Type == EK::Spawned)
+				{
+					Entities.insert(e.Id);
+				}
+				else if (e.Type == EK::Ordered)
+				{
+					CHECK(e.Owner == HOST_SLOT);
+					Self.Router.Dispatch(HOST_SLOT, e.Initial, false);
+				}
+			}
+		}
+
+		Node& Self;
+		std::set<NetId> Entities;
+		std::vector<std::pair<NetId, bool>> Deltas;
+	};
+
+}
+
+TEST(LateJoinOrderedMessagesReachTheGameAfterTheSnapshotEvents)
 {
 	LogCapture log;
 	Rig rig(false, MakeParams(200, 300));
-	SpawnMany(rig, 40);
+	const std::vector<NetId> ids = SpawnMany(rig, 40);
 	Node& ready = rig.Join("A");
 	CHECK(rig.RunUntil([&] { return Ready(ready) && rig.Host->Rep.SlotSyncState(1) == SyncState::Ready; }));
-	std::vector<std::pair<NetId, int>> seen;
+	ready.Clear();
 	Node& joiner = rig.Join("B");
-	for (Node* node : { &ready, &joiner })
-	{
-		node->Router.OnRaw(GAME_ID, Direction::ToClients, "Game", [node, &seen](int, std::span<const uint8_t> body)
-		{
-			ByteReader reader(body);
-			const NetId id = reader.U16();
-			seen.emplace_back(id, node->Rep.OwnerOf(id));
-			return reader.Ok();
-		});
-	}
 	CHECK(rig.RunUntil([&] { return rig.Host->Rep.QueuedBytes(2) > 0; }, 1000));
 	const NetId late = rig.Host->Rep.Spawn(99);
-	ByteWriter message;
-	message.U8(GAME_ID);
-	message.U16(late);
-	CHECK(rig.Host->Rep.BroadcastOrdered(message.Data()) == 2);
-	CHECK(rig.Host->Rep.SendOrdered(2, message.Data()));
+	CHECK(rig.Host->Rep.BroadcastOrdered(Delta{ late }) == 2);
+	CHECK(rig.Host->Rep.SendOrdered(2, Delta{ ids[0] }));
 	CHECK(rig.Host->Router.Stats(GAME_ID).Sent == 2);
-	CHECK(rig.RunUntil([&] { return Ready(joiner) && seen.size() == 3; }));
-	for (const auto& [id, owner] : seen)
-	{
-		CHECK(id == late && owner == HOST_SLOT);
-	}
+	CHECK(rig.RunUntil([&] { return Ready(joiner) && joiner.Count(EK::Ordered) == 2 && ready.Count(EK::Ordered) == 1; }));
 
-	CHECK(!rig.Host->Rep.SendOrdered(2, Bytes{ 0xE3, 1 }));
-	CHECK(!rig.Host->Rep.SendOrdered(2, Bytes{ 0xF5, 1 }));
-	CHECK(!rig.Host->Rep.SendOrdered(2, Bytes{}));
-	CHECK(!rig.Host->Rep.SendOrdered(3, message.Data()));
-	CHECK(!joiner.Rep.SendOrdered(0, message.Data()));
-	CHECK(rig.Host->Rep.BroadcastOrdered(message.Data(), 1) == 1);
+	Game a(ready);
+	Game b(joiner);
+	a.Replay();
+	b.Replay();
+	CHECK(a.Deltas == (std::vector<std::pair<NetId, bool>>{ { late, true } }));
+	CHECK(b.Deltas == (std::vector<std::pair<NetId, bool>>{ { late, true }, { ids[0], true } }));
+	CHECK(joiner.Events[0].Type == EK::Synced && joiner.Events.back().Type == EK::Ordered);
+	CHECK(log.Errors() == 0 && log.Warnings() == 0);
+}
+
+TEST(LateJoinOrderedMessagesAreCheckedOnBothSides)
+{
+	LogCapture log;
+	Rig rig;
+	Node& joiner = rig.Join("A");
+	CHECK(rig.RunUntil([&] { return Ready(joiner) && rig.Host->Rep.SlotSyncState(1) == SyncState::Ready; }));
+	joiner.Clear();
+
+	CHECK(!rig.Host->Rep.SendOrdered(1, Bytes{ 0xE7, 1 }));
+	CHECK(!rig.Host->Rep.SendOrdered(1, Bytes{ 0xF5, 1 }));
+	CHECK(!rig.Host->Rep.SendOrdered(1, Bytes{}));
+	CHECK(!joiner.Rep.SendOrdered(0, Bytes{ GAME_ID, 1 }));
+	CHECK(!rig.Host->Rep.SendOrdered(3, Bytes{ GAME_ID, 1 }));
 	CHECK(log.Errors() == 4);
+	CHECK(rig.Host->Rep.SendOrdered(1, Bytes{ 0xE8, 1 }));
+	CHECK(rig.Host->Rep.SendOrdered(1, Bytes{ 0xDF, 1 }));
+	CHECK(rig.Host->Rep.BroadcastOrdered(Bytes{ GAME_ID, 1 }, 1) == 0);
+	rig.Run(50);
+	CHECK(joiner.Count(EK::Ordered) == 2 && joiner.Events[0].Initial == Bytes({ 0xE8, 1 }) && joiner.Events[1].Initial == Bytes({ 0xDF, 1 }));
+
+	const uint64_t malformed = joiner.Router.Stats(WORLD_ID).DroppedMalformed;
+	CHECK(!DispatchTo(joiner, 0, Bytes(1, 6)));
+	CHECK(!DispatchTo(joiner, 0, Bytes{ 6, 0xE2 }));
+	CHECK(!DispatchTo(joiner, 0, Bytes{ 6, 0xF0 }));
+	CHECK(!DispatchTo(*rig.Host, 1, Bytes{ 6, GAME_ID }));
+	CHECK(joiner.Router.Stats(WORLD_ID).DroppedMalformed == malformed + 3);
+
+	joiner.Clear();
+	Inject(joiner, Begin(0, 0, 0, 0, 0, 2));
+	Inject(joiner, End(0, 0));
+	CHECK(joiner.Rep.GetSyncState() == SyncState::Idle);
+	Inject(joiner, Bytes{ 6, GAME_ID, 1 });
+	CHECK(joiner.Count(EK::Ordered) == 0 && joiner.Rep.DroppedOrdered() == 1);
+	Inject(joiner, Bytes{ 5, 0, 1, 0, 7 });
+	CHECK(joiner.Count(EK::StateChanged) == 0);
+}
+
+TEST(LateJoinAHostCannotSetTheStateOfAClientOwnedObject)
+{
+	LogCapture log;
+	ReplicationParams rp = MakeParams();
+	rp.BroadcastState = true;
+	Rig rig(false, rp);
+	Node& owner = rig.Join("A");
+	CHECK(rig.RunUntil([&] { return Ready(owner); }));
+	const NetId id = rig.Host->Rep.Spawn(3, HOST_SLOT, Bytes(1, 1));
+	CHECK(rig.Host->Rep.SetState(id, Bytes(1, 2)));
+	rig.Run(50);
+	owner.Rep.RequestOwnership(id);
+	CHECK(rig.RunUntil([&] { return owner.Rep.Owns(id); }));
+	CHECK(owner.Count(EK::StateChanged) == 1);
+	CHECK(!rig.Host->Rep.SetState(id, Bytes(1, 3)));
+	CHECK(log.Warnings() == 1);
+	CHECK(owner.Rep.SetState(id, Bytes(1, 4)));
+	rig.Run(50);
+	const Replicator::Event* change = rig.Host->Find(EK::StateChanged, id);
+	CHECK(change != nullptr && change->Initial == Bytes(1, 4) && owner.Count(EK::StateChanged) == 1);
+}
+
+TEST(LateJoinSettingsNeedingMoreThan65535PiecesUseLargerPieces)
+{
+	LogCapture log;
+	ReplicationParams rp = MakeParams(1);
+	rp.WriteWorldSettings = [](ByteWriter& w)
+	{
+		for (const uint8_t b : BigSettings(70000))
+		{
+			w.U8(b);
+		}
+	};
+	Rig rig(false, rp);
+	Node& joiner = rig.Join("A");
+	CHECK(rig.RunUntil([&] { return Ready(joiner); }));
+	CHECK(!joiner.Events.empty() && joiner.Events[0].Type == EK::Synced && joiner.Events[0].Initial == BigSettings(70000));
+	CHECK(log.Errors() == 0);
 }

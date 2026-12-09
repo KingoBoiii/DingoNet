@@ -64,6 +64,8 @@ namespace Dingo::Net
 		constexpr uint8_t k_PartDone = 3;
 		constexpr uint8_t k_PartSettings = 4;
 		constexpr uint8_t k_PartState = 5;
+		constexpr uint8_t k_PartOrdered = 6;
+		constexpr size_t k_OrderedHeaderBytes = 2;
 		constexpr size_t k_MaxPieces = 0xFFFF;
 		constexpr size_t k_MaxFrameEntryBytes = 65000;
 		constexpr size_t k_MaxInitialBytes = k_MaxFrameEntryBytes;
@@ -821,16 +823,16 @@ namespace Dingo::Net
 			return false;
 		}
 		Object& object = it->second;
+		if (!Owns(id))
+		{
+			Internal::LogWarn("replication: SetState({}) by a peer that does not own it; ignored", id);
+			return false;
+		}
 		if (m_Session.IsHost())
 		{
 			object.Initial.assign(state.begin(), state.end());
 			ForwardState(id, object, -1);
 			return true;
-		}
-		if (!Owns(id))
-		{
-			Internal::LogWarn("replication: SetState({}) by a client that does not own it; ignored", id);
-			return false;
 		}
 		ByteWriter writer;
 		writer.U8(IdOf(MsgWorldState));
@@ -840,6 +842,7 @@ namespace Dingo::Net
 		PutRaw(writer, state);
 		if (!m_Session.Send(HOST_SLOT, writer.Data(), Delivery::Reliable))
 		{
+			Internal::LogWarn("replication: SetState({}) could not be sent to the host", id);
 			return false;
 		}
 		if (m_Router)
@@ -860,28 +863,30 @@ namespace Dingo::Net
 		bool reached = false;
 		for (int slot = 1; slot < m_Session.MaxSlots(); slot++)
 		{
-			if (slot == exceptSlot || !m_Session.SlotTaken(slot))
+			if (!m_Session.SlotTaken(slot))
 			{
 				continue;
 			}
+			// A newer state supersedes a queued one: a client owner cannot grow a stalled joiner's outbox without bound, and the
+			// sender itself must not get an older state after its own write.
 			const size_t i = static_cast<size_t>(slot);
-			if (!m_Params.BroadcastState && m_SlotSync[i] != SyncState::Syncing)
-			{
-				continue;
-			}
-			// A newer state supersedes a queued one, so a client owner cannot grow a stalled joiner's outbox without bound.
 			std::deque<OutboxMessage>& box = m_Outbox[i];
 			const auto stale = std::find_if(box.begin(), box.end(), [id](const OutboxMessage& message) { return message.StateOf == id; });
-			if (stale != box.end())
+			const bool replaced = stale != box.end();
+			if (replaced)
 			{
 				m_OutboxBytes[i] -= stale->Bytes.size();
 				box.erase(stale);
+			}
+			if (slot == exceptSlot || (!m_Params.BroadcastState && m_SlotSync[i] != SyncState::Syncing))
+			{
+				continue;
 			}
 			if (!box.empty())
 			{
 				m_OutboxBytes[i] += writer.Size();
 				box.push_back({ writer.Data(), MsgWorldState, false, false, id });
-				reached = true;
+				reached |= !replaced;
 				continue;
 			}
 			reached |= SendSlot(slot, writer.Data());
@@ -910,13 +915,27 @@ namespace Dingo::Net
 			Internal::LogError("replication: message id 0x{:02X} belongs to the session or the Replicator; not sent", id);
 			return false;
 		}
-		if (message.size() > ReliableBudget(m_Session))
+		if (message.size() > OrderedLimit())
 		{
-			Internal::LogError("replication: ordered message 0x{:02X} is {} bytes, over the transport's {}; not sent", id, message.size(),
-				ReliableBudget(m_Session));
+			Internal::LogError("replication: ordered message 0x{:02X} is {} bytes, over the {} the transport holds; not sent", id, message.size(),
+				OrderedLimit());
 			return false;
 		}
 		return true;
+	}
+
+	size_t Replicator::OrderedLimit() const
+	{
+		return SaturatingSub(ReliableBudget(m_Session), k_OrderedHeaderBytes);
+	}
+
+	std::vector<uint8_t> Replicator::WrapOrdered(std::span<const uint8_t> message) const
+	{
+		ByteWriter writer;
+		writer.U8(IdOf(MsgWorldState));
+		writer.U8(k_PartOrdered);
+		PutRaw(writer, message);
+		return writer.Data();
 	}
 
 	bool Replicator::SendOrdered(int slot, std::span<const uint8_t> message)
@@ -926,7 +945,7 @@ namespace Dingo::Net
 		{
 			return false;
 		}
-		if (!SendSlot(slot, std::vector<uint8_t>(message.begin(), message.end())))
+		if (!SendSlot(slot, WrapOrdered(message)))
 		{
 			return false;
 		}
@@ -944,7 +963,7 @@ namespace Dingo::Net
 		{
 			return 0;
 		}
-		const std::vector<uint8_t> bytes(message.begin(), message.end());
+		const std::vector<uint8_t> bytes = WrapOrdered(message);
 		int reached = 0;
 		for (int slot = 1; slot < m_Session.MaxSlots(); slot++)
 		{
@@ -1575,6 +1594,8 @@ namespace Dingo::Net
 			return OnWorldSettings(rest);
 		case k_PartState:
 			return OnState(slot, rest);
+		case k_PartOrdered:
+			return OnOrdered(rest);
 		default:
 			return false;
 		}
@@ -1714,6 +1735,25 @@ namespace Dingo::Net
 			return true;
 		}
 		PushEvent(Event::Kind::StateChanged, id, it->second, std::vector<uint8_t>(state.begin(), state.end()));
+		return true;
+	}
+
+	bool Replicator::OnOrdered(std::span<const uint8_t> body)
+	{
+		if (m_Session.IsHost() || body.empty() || IsSessionMessage(body[0]) || (body[0] >= m_Params.FirstMessageId && body[0] < IdOf(MsgCount)))
+		{
+			return false;
+		}
+		if (m_SyncState != SyncState::Ready)
+		{
+			m_DroppedOrdered++;
+			return true;
+		}
+		Event event;
+		event.Type = Event::Kind::Ordered;
+		event.Owner = HOST_SLOT;
+		event.Initial.assign(body.begin(), body.end());
+		m_Events.push_back(std::move(event));
 		return true;
 	}
 

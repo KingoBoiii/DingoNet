@@ -2,10 +2,10 @@
 
 ## Unreleased (v0.6.0)
 
-- `Replicator::SetState` (#28): mutable per-object state that replaces the `Spawn` bytes in a joiner's snapshot; a client owner's change goes through the host. `ReplicationParams::BroadcastState` forwards every change to every client; `StateChanged` event.
-- `Replicator::SendOrdered`/`BroadcastOrdered` (#29): reliable game messages that wait in a joiner's outbox behind its snapshot, in order with the `Replicator`'s own messages.
+- `Replicator::SetState` (#28): mutable per-object state that replaces the `Spawn` bytes in a joiner's snapshot; only the owner sets it, and a client owner's change goes through the host. `ReplicationParams::BroadcastState` forwards every change to every client; `StateChanged` event.
+- `Replicator::SendOrdered`/`BroadcastOrdered` (#29): reliable game messages that wait in a joiner's outbox behind its snapshot and arrive on the client as `Ordered` events, in order with `Synced`, `Spawned` and `StateChanged`; the game dispatches them while it walks the events.
 - World settings larger than a frame (#30): sent as `WorldState` `Settings` pieces after `Begin`, capped by `ReplicationParams::MaxWorldSettingsBytes` (1 MiB); the snapshot CRC covers them.
-- Replication is protocol 4 (`Begin` carries `SettingsBytes` instead of the settings; new parts `Settings` and `State`). `k_SessionProtocol` stays 2.
+- Replication is protocol 4 (`Begin` carries `SettingsBytes` instead of the settings; new parts `Settings`, `State` and `Ordered`). The Opus pre-tag review (`.claude/reviews/2026-12-09-v0.6-review.md`, F1-F3 and nits) is fixed. `k_SessionProtocol` stays 2.
 
 ## v0.5.0
 

@@ -107,7 +107,10 @@ namespace Dingo::Net
 				// never finished (Owner = its slot, Failure = Timeout); the slot stays Syncing, so a late Done still completes it: kick the slot if you will not wait.
 				SyncFailed,
 				// Another peer's SetState reached us (Initial = the new state). Not raised on the peer that called SetState.
-				StateChanged
+				StateChanged,
+				// Client: a SendOrdered/BroadcastOrdered message (Initial = its bytes, id byte first), in order with the other events:
+				// pass it to the router with Dispatch(HOST_SLOT, Initial, false) while handling the events.
+				Ordered
 			};
 
 			Kind Type = Kind::Spawned;
@@ -139,8 +142,8 @@ namespace Dingo::Net
 		// of the Spawn's initial bytes. A client's change goes to the host; see ReplicationParams::BroadcastState for the rest.
 		bool SetState(NetId id, std::span<const uint8_t> state);
 
-		// Host: a reliable game message (id byte first) that a joiner gets after its snapshot, in order with the Replicator's
-		// own messages; a Ready slot gets it at once. False for an empty seat, a session or Replicator id, or one over the
+		// Host: a reliable game message (id byte first) that the client receives as an Ordered event, after its snapshot and
+		// in order with the Replicator's own events. False for an empty seat, a session or Replicator id, or one over the
 		// transport's reliable limit. An epoch drops whatever is still queued.
 		bool SendOrdered(int slot, std::span<const uint8_t> message);
 		// Host: SendOrdered to every seated client but exceptSlot; how many it reached.
@@ -206,6 +209,8 @@ namespace Dingo::Net
 		uint64_t RelayOverflowed() const { return m_RelayOverflowed; }
 		// Client: track entries received before Ready and dropped.
 		uint64_t DroppedSyncing() const { return m_DroppedSyncing; }
+		// Client: Ordered messages received while not Ready (only after an epoch or sync failure) and dropped.
+		uint64_t DroppedOrdered() const { return m_DroppedOrdered; }
 
 	private:
 		enum Msg : uint8_t
@@ -332,6 +337,9 @@ namespace Dingo::Net
 		void ForwardState(NetId id, const Object& object, int exceptSlot);
 		size_t StateLimit() const;
 		bool OrderedAllowed(std::span<const uint8_t> message) const;
+		size_t OrderedLimit() const;
+		std::vector<uint8_t> WrapOrdered(std::span<const uint8_t> message) const;
+		bool OnOrdered(std::span<const uint8_t> body);
 
 		struct RestampPacket
 		{
@@ -392,6 +400,7 @@ namespace Dingo::Net
 		uint64_t m_OutgoingOverflowed = 0;
 		uint64_t m_DroppedSyncing = 0;
 		uint64_t m_RelayOverflowed = 0;
+		uint64_t m_DroppedOrdered = 0;
 		bool m_LoggedOutgoingOverflow = false;
 		bool m_HasHostMs = false;
 		int64_t m_HostMs = 0;
