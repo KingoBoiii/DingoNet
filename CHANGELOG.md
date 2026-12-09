@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (v0.6.0)
+
+- `Replicator::SetState` (#28): mutable per-object state that replaces the `Spawn` bytes in a joiner's snapshot; a client owner's change goes through the host. `ReplicationParams::BroadcastState` forwards every change to every client; `StateChanged` event.
+- `Replicator::SendOrdered`/`BroadcastOrdered` (#29): reliable game messages that wait in a joiner's outbox behind its snapshot, in order with the `Replicator`'s own messages.
+- World settings larger than a frame (#30): sent as `WorldState` `Settings` pieces after `Begin`, capped by `ReplicationParams::MaxWorldSettingsBytes` (1 MiB); the snapshot CRC covers them.
+- Replication is protocol 4 (`Begin` carries `SettingsBytes` instead of the settings; new parts `Settings` and `State`). `k_SessionProtocol` stays 2.
+
 ## v0.5.0
 
 - Phase 1 fakes: a fake Steam networking sockets (`tests/steam/FakeSteamSockets.{h,cpp}`: listen sockets, the connection state machine, poll groups, lanes, queued status callbacks, unreliable reorder and drop knobs) and a shared callback stub.

@@ -22,7 +22,7 @@ namespace Dingo::Net
 	inline constexpr int HOST_SLOT = 0;
 
 	// Folded into the game's ContentHash by WithReplication; bumped when the replication messages change.
-	inline constexpr uint16_t k_ReplicationProtocol = 3;
+	inline constexpr uint16_t k_ReplicationProtocol = 4;
 
 	struct ReplicationParams
 	{
@@ -48,6 +48,10 @@ namespace Dingo::Net
 		// Host: the game's settings for the joiner (seed, tick, ...), and an object's current track value (nothing written: no track).
 		std::function<void(ByteWriter&)> WriteWorldSettings;
 		std::function<void(NetId, ByteWriter&)> WriteCurrentTrack;
+		// Host: settings over this many bytes log an error and go out empty. Client: a snapshot announcing more fails as Malformed.
+		size_t MaxWorldSettingsBytes = 1024 * 1024;
+		// Host: forward every SetState to every client. Off: only clients still syncing (whose snapshot is already taken) get them.
+		bool BroadcastState = false;
 		// Host: at most this many TrackBatch wire bytes (group and entry headers included) are relayed per client slot per Update;
 		// a group that would pass it is dropped whole. 0: unlimited. 8 KB is about 100 poses of 12 bones a frame, far over a co-op avatar.
 		size_t RelayBytesPerSource = 8 * 1024;
@@ -101,7 +105,9 @@ namespace Dingo::Net
 				Synced,
 				// The sync failed (Failure); the state is Idle and the game decides whether to Stop. Host: raised for a joiner that
 				// never finished (Owner = its slot, Failure = Timeout); the slot stays Syncing, so a late Done still completes it: kick the slot if you will not wait.
-				SyncFailed
+				SyncFailed,
+				// Another peer's SetState reached us (Initial = the new state). Not raised on the peer that called SetState.
+				StateChanged
 			};
 
 			Kind Type = Kind::Spawned;
@@ -128,6 +134,35 @@ namespace Dingo::Net
 		// under the same rules. A request is arbitrated against the current owner, whatever generation the asker saw.
 		void RequestOwnership(NetId id);
 		void ReleaseOwnership(NetId id);
+
+		// The host, or the client that owns `id`: replaces the object's state, the bytes a joiner's snapshot carries in place
+		// of the Spawn's initial bytes. A client's change goes to the host; see ReplicationParams::BroadcastState for the rest.
+		bool SetState(NetId id, std::span<const uint8_t> state);
+
+		// Host: a reliable game message (id byte first) that a joiner gets after its snapshot, in order with the Replicator's
+		// own messages; a Ready slot gets it at once. False for an empty seat, a session or Replicator id, or one over the
+		// transport's reliable limit. An epoch drops whatever is still queued.
+		bool SendOrdered(int slot, std::span<const uint8_t> message);
+		// Host: SendOrdered to every seated client but exceptSlot; how many it reached.
+		int BroadcastOrdered(std::span<const uint8_t> message, int exceptSlot = -1);
+
+		template<NetMessage T>
+		bool SendOrdered(int slot, const T& message)
+		{
+			static_assert(static_cast<Delivery>(T::Send) == Delivery::Reliable && static_cast<Direction>(T::Dir) != Direction::ToHost,
+				"SendOrdered takes a reliable message the host may send");
+			const std::optional<std::vector<uint8_t>> bytes = Encode(message);
+			return bytes && SendOrdered(slot, *bytes);
+		}
+
+		template<NetMessage T>
+		int BroadcastOrdered(const T& message, int exceptSlot = -1)
+		{
+			static_assert(static_cast<Delivery>(T::Send) == Delivery::Reliable && static_cast<Direction>(T::Dir) != Direction::ToHost,
+				"BroadcastOrdered takes a reliable message the host may send");
+			const std::optional<std::vector<uint8_t>> bytes = Encode(message);
+			return bytes ? BroadcastOrdered(*bytes, exceptSlot) : 0;
+		}
 
 		// The three getters only read: they show the state as of the last Update or other call, which is where the session
 		// is polled (a seat change or an epoch the session has seen since is not in them yet).
@@ -202,6 +237,7 @@ namespace Dingo::Net
 			Msg Type = MsgWorldState;
 			bool CountWhenSent = false;
 			bool IsEnd = false;
+			NetId StateOf = NO_NET_ID;
 		};
 
 		struct SnapshotEntry
@@ -220,6 +256,8 @@ namespace Dingo::Net
 			uint16_t ObjectCount = 0;
 			uint16_t ChunkCount = 0;
 			uint32_t TotalBytes = 0;
+			uint32_t SettingsBytes = 0;
+			uint16_t SettingsReceived = 0;
 			std::vector<uint8_t> Settings;
 			uint16_t ChunksReceived = 0;
 			uint32_t BytesReceived = 0;
@@ -288,6 +326,12 @@ namespace Dingo::Net
 		bool OnWorldChunk(std::span<const uint8_t> body);
 		bool OnWorldEnd(std::span<const uint8_t> body);
 		bool OnWorldDone(int slot, std::span<const uint8_t> body);
+		bool OnWorldSettings(std::span<const uint8_t> body);
+		bool OnState(int slot, std::span<const uint8_t> body);
+		bool SettingsComplete();
+		void ForwardState(NetId id, const Object& object, int exceptSlot);
+		size_t StateLimit() const;
+		bool OrderedAllowed(std::span<const uint8_t> message) const;
 
 		struct RestampPacket
 		{

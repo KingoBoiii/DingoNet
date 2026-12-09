@@ -361,7 +361,7 @@ namespace
 		return w.Data();
 	}
 
-	Bytes Begin(uint8_t epoch, uint32_t hostMs, uint16_t objects, uint16_t chunks, uint32_t total, const Bytes& settings)
+	Bytes Begin(uint8_t epoch, uint32_t hostMs, uint16_t objects, uint16_t chunks, uint32_t total, uint32_t settingsBytes = 0)
 	{
 		ByteWriter w;
 		w.U8(0);
@@ -370,7 +370,16 @@ namespace
 		w.U16(objects);
 		w.U16(chunks);
 		w.U32(total);
-		for (const uint8_t b : settings)
+		w.U32(settingsBytes);
+		return w.Data();
+	}
+
+	Bytes SettingsPart(uint16_t index, const Bytes& bytes)
+	{
+		ByteWriter w;
+		w.U8(4);
+		w.U16(index);
+		for (const uint8_t b : bytes)
 		{
 			w.U8(b);
 		}
@@ -1071,48 +1080,53 @@ TEST(LateJoinSnapshotFollowsTheWireSpec)
 	all.insert(all.end(), two.begin(), two.end());
 	const Bytes settings{ 0xAA, 0xBB };
 
-	Inject(joiner, Begin(0, 1500, 2, 1, static_cast<uint32_t>(all.size()), settings));
+	Bytes signedBytes = settings;
+	signedBytes.insert(signedBytes.end(), all.begin(), all.end());
+
+	Inject(joiner, Begin(0, 1500, 2, 1, static_cast<uint32_t>(all.size()), static_cast<uint32_t>(settings.size())));
 	CHECK(joiner.Rep.GetSyncState() == SyncState::Syncing);
+	Inject(joiner, SettingsPart(0, Bytes(1, 0xAA)));
+	Inject(joiner, SettingsPart(1, Bytes(1, 0xBB)));
 	Inject(joiner, Chunk(0, all));
-	Inject(joiner, End(1, Crc32(all)));
+	Inject(joiner, End(1, Crc32(signedBytes)));
 	CHECK(Ready(joiner));
 	CHECK(joiner.Events.size() == 3 && joiner.Events[0].Type == EK::Synced && joiner.Events[0].Initial == settings);
 	CHECK(joiner.Events[1].Type == EK::Spawned && joiner.Events[1].Id == 5 && joiner.Events[1].ObjectKind == 3 && joiner.Events[1].Owner == 0 && joiner.Events[1].Initial == Bytes({ 1, 2 }));
 	CHECK(joiner.Events[2].Id == 6 && joiner.Events[2].Owner == 1);
-	CHECK(joiner.Tracks.size() == 1 && joiner.Tracks[0].Id == 5 && joiner.Tracks[0].Data == Bytes({ 9 }) && std::abs(joiner.Tracks[0].Time - 1.5) < 1e-9);
+	CHECK(joiner.Tracks.size() == 1 && joiner.Tracks[0].Id == 5 && joiner.Tracks[0].Data == Bytes(1, 9) && std::abs(joiner.Tracks[0].Time - 1.5) < 1e-9);
 	CHECK(joiner.Rep.OwnerOf(5) == 0 && joiner.Rep.OwnerOf(6) == 1);
 
 	joiner.Clear();
-	Inject(joiner, Begin(5, 0, 0, 0, 0, {}));
+	Inject(joiner, Begin(5, 0, 0, 0, 0));
 	CHECK(Ready(joiner));
 	Inject(joiner, Chunk(0, all));
 	CHECK(joiner.Events.empty());
 
-	Inject(joiner, Begin(0, 0, 2, 2, static_cast<uint32_t>(all.size()), {}));
+	Inject(joiner, Begin(0, 0, 2, 2, static_cast<uint32_t>(all.size())));
 	Inject(joiner, Chunk(1, all));
 	CHECK(joiner.Count(EK::SyncFailed) == 1 && joiner.Events[0].Failure == SyncFailure::MissingChunk);
 	CHECK(joiner.Rep.GetSyncState() == SyncState::Idle);
 	joiner.Clear();
 
-	Inject(joiner, Begin(0, 0, 2, 1, static_cast<uint32_t>(all.size()), {}));
+	Inject(joiner, Begin(0, 0, 2, 1, static_cast<uint32_t>(all.size())));
 	Inject(joiner, Chunk(0, all));
 	Inject(joiner, End(1, Crc32(all) ^ 1u));
 	CHECK(joiner.Count(EK::SyncFailed) == 1 && joiner.Events[0].Failure == SyncFailure::Checksum);
 	joiner.Clear();
 
-	Inject(joiner, Begin(0, 0, 2, 1, static_cast<uint32_t>(all.size()) - 1, {}));
+	Inject(joiner, Begin(0, 0, 2, 1, static_cast<uint32_t>(all.size()) - 1));
 	Inject(joiner, Chunk(0, all));
 	CHECK(joiner.Count(EK::SyncFailed) == 1 && joiner.Events[0].Failure == SyncFailure::Malformed);
 	joiner.Clear();
 
-	Inject(joiner, Begin(0, 0, 1, 1, static_cast<uint32_t>(one.size() * 2), {}));
+	Inject(joiner, Begin(0, 0, 1, 1, static_cast<uint32_t>(one.size() * 2)));
 	Bytes twice = one;
 	twice.insert(twice.end(), one.begin(), one.end());
 	Inject(joiner, Chunk(0, twice));
 	CHECK(joiner.Count(EK::SyncFailed) == 1 && joiner.Events[0].Failure == SyncFailure::Malformed);
 	joiner.Clear();
 
-	Inject(joiner, Begin(0, 0, 2, 1, static_cast<uint32_t>(all.size()), {}));
+	Inject(joiner, Begin(0, 0, 2, 1, static_cast<uint32_t>(all.size())));
 	Inject(joiner, Chunk(0, all));
 	Inject(joiner, End(1, Crc32(all)));
 	CHECK(Ready(joiner) && joiner.Count(EK::Synced) == 1);
@@ -1126,7 +1140,7 @@ TEST(LateJoinHostRejectsWorldStateFromClientsAndClientsRejectDone)
 	CHECK(rig.RunUntil([&] { return Ready(joiner) && rig.Host->Rep.SlotSyncState(1) == SyncState::Ready; }));
 	const auto dispatch = [](Node& node, int slot, const Bytes& body) { return DispatchTo(node, slot, body); };
 	const uint64_t before = rig.Host->Router.Stats(WORLD_ID).DroppedMalformed;
-	dispatch(*rig.Host, 1, Begin(0, 0, 0, 0, 0, {}));
+	dispatch(*rig.Host, 1, Begin(0, 0, 0, 0, 0));
 	dispatch(*rig.Host, 1, Chunk(0, Entry(1, 1, 0, 0, {}, {})));
 	dispatch(*rig.Host, 1, End(0, 0));
 	dispatch(*rig.Host, 1, Bytes(1, 9));
@@ -1186,9 +1200,9 @@ TEST(LateJoinRegisterClaimsEightIdsAndTheProtocolChangesTheHash)
 	}
 	CHECK(!router.Registered(0xE8));
 	CHECK(router.NameOf(0xE7) == "WorldState");
-	static_assert(k_ReplicationProtocol == 3);
-	CHECK(WithReplication(CONTENT) == 0x55297722u);
-	CHECK(WithReplication(CONTENT) != 0xD40EFC2Du);
+	static_assert(k_ReplicationProtocol == 4);
+	CHECK(WithReplication(CONTENT) == 0x1AA7F6ABu);
+	CHECK(WithReplication(CONTENT) != 0x55297722u);
 }
 
 TEST(LateJoinALeaveAndAJoinInOneFrameNeverSendsTheJoinerAReclaim)
@@ -1257,13 +1271,14 @@ TEST(LateJoinADuplicateDoneAndADoneBeforeEndAreIgnored)
 	CHECK(rig.Host->Count(EK::Synced) == 1);
 }
 
-TEST(LateJoinWorldSettingsOverTheMessageLimitGoOutEmpty)
+TEST(LateJoinWorldSettingsOverMaxWorldSettingsBytesGoOutEmpty)
 {
 	LogCapture log;
 	ReplicationParams rp = MakeParams();
+	rp.MaxWorldSettingsBytes = 1000;
 	rp.WriteWorldSettings = [](ByteWriter& w)
 	{
-		for (int i = 0; i < 65001; i++)
+		for (int i = 0; i < 1001; i++)
 		{
 			w.U8(1);
 		}
@@ -1273,4 +1288,236 @@ TEST(LateJoinWorldSettingsOverTheMessageLimitGoOutEmpty)
 	CHECK(rig.RunUntil([&] { return Ready(joiner); }));
 	CHECK(joiner.Events[0].Type == EK::Synced && joiner.Events[0].Initial.empty());
 	CHECK(log.Errors() == 1);
+}
+
+namespace
+{
+
+	Bytes BigSettings(size_t size)
+	{
+		Bytes bytes(size);
+		for (size_t i = 0; i < size; i++)
+		{
+			bytes[i] = static_cast<uint8_t>((i * 31) % 251);
+		}
+		return bytes;
+	}
+
+	constexpr uint8_t GAME_ID = 0x10;
+
+}
+
+TEST(LateJoinWorldSettingsLargerThanAFrameArriveInPieces)
+{
+	LogCapture log;
+	ReplicationParams rp = MakeParams(16 * 1024);
+	rp.WriteWorldSettings = [](ByteWriter& w)
+	{
+		for (const uint8_t b : BigSettings(200000))
+		{
+			w.U8(b);
+		}
+	};
+	Rig rig(false, rp);
+	const std::vector<NetId> ids = SpawnMany(rig, 20);
+	Node& joiner = rig.Join("A");
+	CHECK(rig.RunUntil([&] { return Ready(joiner) && rig.Host->Rep.SlotSyncState(1) == SyncState::Ready; }));
+	CHECK(joiner.Events[0].Type == EK::Synced && joiner.Events[0].Initial == BigSettings(200000));
+	CHECK(joiner.Ids(EK::Spawned) == ids);
+	CHECK(log.Errors() == 0 && log.Warnings() == 0);
+}
+
+TEST(LateJoinSettingsPiecesAreCheckedOnTheWire)
+{
+	LogCapture log;
+	Rig rig;
+	Node& joiner = rig.Join("A");
+	CHECK(rig.RunUntil([&] { return Ready(joiner); }));
+	joiner.Clear();
+	const Bytes one = Entry(5, 3, 0, 0, Bytes(1, 1), Bytes{});
+
+	Inject(joiner, Begin(0, 0, 1, 1, static_cast<uint32_t>(one.size()), 4));
+	Inject(joiner, SettingsPart(0, Bytes{ 1, 2 }));
+	Inject(joiner, Chunk(0, one));
+	CHECK(joiner.Count(EK::SyncFailed) == 1 && joiner.Events[0].Failure == SyncFailure::MissingChunk);
+	joiner.Clear();
+
+	Inject(joiner, Begin(0, 0, 0, 0, 0, 2));
+	Inject(joiner, SettingsPart(1, Bytes{ 1, 2 }));
+	CHECK(joiner.Count(EK::SyncFailed) == 1 && joiner.Events[0].Failure == SyncFailure::MissingChunk);
+	joiner.Clear();
+
+	Inject(joiner, Begin(0, 0, 0, 0, 0, 2));
+	Inject(joiner, SettingsPart(0, Bytes{ 1, 2, 3 }));
+	CHECK(joiner.Count(EK::SyncFailed) == 1 && joiner.Events[0].Failure == SyncFailure::Malformed);
+	joiner.Clear();
+
+	Inject(joiner, Begin(0, 0, 0, 0, 0, 2));
+	Inject(joiner, End(0, Crc32(Bytes{})));
+	CHECK(joiner.Count(EK::SyncFailed) == 1 && joiner.Events[0].Failure == SyncFailure::MissingChunk);
+	joiner.Clear();
+
+	Inject(joiner, Begin(0, 0, 1, 1, static_cast<uint32_t>(one.size()), 2));
+	Inject(joiner, SettingsPart(0, Bytes{ 1, 2 }));
+	Inject(joiner, Chunk(0, one));
+	Inject(joiner, SettingsPart(1, Bytes(1, 3)));
+	CHECK(joiner.Count(EK::SyncFailed) == 1 && joiner.Events[0].Failure == SyncFailure::Malformed);
+	joiner.Clear();
+
+	const uint64_t malformed = joiner.Router.Stats(WORLD_ID).DroppedMalformed;
+	Inject(joiner, Begin(0, 0, 0, 0, 0, static_cast<uint32_t>(rig.Rp.MaxWorldSettingsBytes + 1)));
+	CHECK(joiner.Count(EK::SyncFailed) == 1 && joiner.Events[0].Failure == SyncFailure::Malformed);
+	CHECK(joiner.Router.Stats(WORLD_ID).DroppedMalformed == malformed + 1);
+	joiner.Clear();
+
+	CHECK(!DispatchTo(*rig.Host, 1, SettingsPart(0, Bytes{ 1, 2 })));
+
+	Inject(joiner, Begin(0, 0, 0, 0, 0, 2));
+	Inject(joiner, SettingsPart(0, Bytes{ 7, 8 }));
+	Inject(joiner, End(0, Crc32(Bytes{ 7, 8 })));
+	CHECK(Ready(joiner) && joiner.Count(EK::Synced) == 1 && joiner.Events[0].Initial == Bytes({ 7, 8 }));
+}
+
+TEST(LateJoinSetStateReplacesTheSnapshotBytes)
+{
+	LogCapture log;
+	Rig rig;
+	Node& early = rig.Join("A");
+	CHECK(rig.RunUntil([&] { return Ready(early); }));
+	const NetId id = rig.Host->Rep.Spawn(7, HOST_SLOT, Bytes(1, 1));
+	rig.Run(50);
+	early.Clear();
+	CHECK(rig.Host->Rep.SetState(id, Bytes{ 2, 2 }));
+	rig.Run(50);
+	CHECK(early.Count(EK::StateChanged) == 0);
+
+	Node& late = rig.Join("B");
+	CHECK(rig.RunUntil([&] { return Ready(late); }));
+	CHECK(late.Find(EK::Spawned, id) != nullptr && late.Find(EK::Spawned, id)->Initial == Bytes({ 2, 2 }));
+	CHECK(rig.Host->Count(EK::StateChanged) == 0);
+	CHECK(log.Errors() == 0 && log.Warnings() == 0);
+}
+
+TEST(LateJoinSetStateDuringASnapshotReachesTheJoinerAfterIt)
+{
+	LogCapture log;
+	Rig rig(false, MakeParams(200, 300));
+	const std::vector<NetId> ids = SpawnMany(rig, 40);
+	Node& joiner = rig.Join("A");
+	CHECK(rig.RunUntil([&] { return rig.Host->Rep.QueuedBytes(1) > 0; }, 1000));
+	CHECK(rig.Host->Rep.SetState(ids[39], Bytes{ 8, 8 }));
+	const size_t queued = rig.Host->Rep.QueuedBytes(1);
+	CHECK(rig.Host->Rep.SetState(ids[39], Bytes{ 9, 9, 9 }));
+	CHECK(rig.Host->Rep.QueuedBytes(1) == queued + 1);
+	CHECK(rig.RunUntil([&] { return Ready(joiner) && joiner.Count(EK::StateChanged) == 1; }));
+	CHECK(joiner.Find(EK::Spawned, ids[39])->Initial == InitialFor(39));
+	const Replicator::Event* change = joiner.Find(EK::StateChanged, ids[39]);
+	CHECK(change != nullptr && change->Initial == Bytes({ 9, 9, 9 }) && change->ObjectKind == 10 + 39 % 4);
+	CHECK(joiner.Events.back().Type == EK::StateChanged);
+}
+
+TEST(LateJoinAClientOwnerSetsStateThroughTheHost)
+{
+	LogCapture log;
+	ReplicationParams rp = MakeParams();
+	rp.BroadcastState = true;
+	Rig rig(false, rp);
+	Node& owner = rig.Join("A");
+	Node& other = rig.Join("B");
+	CHECK(rig.RunUntil([&] { return Ready(owner) && Ready(other); }));
+	const NetId mine = rig.Host->Rep.Spawn(3, 1, Bytes(1, 1));
+	const NetId hosts = rig.Host->Rep.Spawn(4, HOST_SLOT, Bytes(1, 1));
+	CHECK(rig.RunUntil([&] { return owner.Rep.Owns(mine) && other.Rep.OwnerOf(mine) == 1; }));
+
+	CHECK(owner.Rep.SetState(mine, Bytes{ 5, 6 }));
+	CHECK(!owner.Rep.SetState(hosts, Bytes{ 5, 6 }));
+	CHECK(!other.Rep.SetState(mine, Bytes(1, 7)));
+	CHECK(rig.RunUntil([&] { return other.Count(EK::StateChanged) == 1; }));
+	rig.Run(50);
+	CHECK(rig.Host->Count(EK::StateChanged) == 1 && rig.Host->Find(EK::StateChanged, mine)->Initial == Bytes({ 5, 6 }));
+	CHECK(rig.Host->Find(EK::StateChanged, mine)->Owner == 1);
+	CHECK(other.Find(EK::StateChanged, mine)->Initial == Bytes({ 5, 6 }));
+	CHECK(owner.Count(EK::StateChanged) == 0);
+
+	CHECK(rig.Host->Rep.SetState(hosts, Bytes(1, 8)));
+	CHECK(rig.RunUntil([&] { return owner.Count(EK::StateChanged) == 1 && other.Count(EK::StateChanged) == 2; }));
+
+	Node& late = rig.Join("C");
+	CHECK(rig.RunUntil([&] { return Ready(late); }));
+	CHECK(late.Find(EK::Spawned, mine)->Initial == Bytes({ 5, 6 }) && late.Find(EK::Spawned, hosts)->Initial == Bytes(1, 8));
+	CHECK(log.Errors() == 0 && log.Warnings() == 2);
+}
+
+TEST(LateJoinAStaleOrForeignStateIsDroppedOnTheHost)
+{
+	LogCapture log;
+	Rig rig;
+	Node& a = rig.Join("A");
+	CHECK(rig.RunUntil([&] { return Ready(a); }));
+	const NetId id = rig.Host->Rep.Spawn(3, 1, Bytes(1, 1));
+	rig.Run(50);
+	const auto state = [&](NetId target, uint8_t gen)
+	{
+		ByteWriter w;
+		w.U8(5);
+		w.U16(target);
+		w.U8(gen);
+		w.U8(42);
+		return w.Data();
+	};
+	CHECK(DispatchTo(*rig.Host, 1, state(id, 1)));
+	CHECK(DispatchTo(*rig.Host, 2, state(id, 0)));
+	CHECK(DispatchTo(*rig.Host, 1, state(999, 0)));
+	CHECK(rig.Host->Rep.DroppedStaleOwner() == 1 && rig.Host->Rep.DroppedNotOwner() == 1 && rig.Host->Rep.DroppedUnknown() == 1);
+	const uint64_t before = rig.Host->Router.Stats(WORLD_ID).DroppedMalformed;
+	CHECK(!DispatchTo(*rig.Host, 1, Bytes{ 5, 0 }));
+	CHECK(!DispatchTo(*rig.Host, 1, state(0, 0)));
+	CHECK(rig.Host->Router.Stats(WORLD_ID).DroppedMalformed == before + 2);
+	rig.Host->Drain();
+	CHECK(rig.Host->Count(EK::StateChanged) == 0);
+	CHECK(DispatchTo(*rig.Host, 1, state(id, 0)));
+	rig.Host->Drain();
+	CHECK(rig.Host->Count(EK::StateChanged) == 1);
+}
+
+TEST(LateJoinOrderedMessagesReachAJoinerAfterItsSnapshot)
+{
+	LogCapture log;
+	Rig rig(false, MakeParams(200, 300));
+	SpawnMany(rig, 40);
+	Node& ready = rig.Join("A");
+	CHECK(rig.RunUntil([&] { return Ready(ready) && rig.Host->Rep.SlotSyncState(1) == SyncState::Ready; }));
+	std::vector<std::pair<NetId, int>> seen;
+	Node& joiner = rig.Join("B");
+	for (Node* node : { &ready, &joiner })
+	{
+		node->Router.OnRaw(GAME_ID, Direction::ToClients, "Game", [node, &seen](int, std::span<const uint8_t> body)
+		{
+			ByteReader reader(body);
+			const NetId id = reader.U16();
+			seen.emplace_back(id, node->Rep.OwnerOf(id));
+			return reader.Ok();
+		});
+	}
+	CHECK(rig.RunUntil([&] { return rig.Host->Rep.QueuedBytes(2) > 0; }, 1000));
+	const NetId late = rig.Host->Rep.Spawn(99);
+	ByteWriter message;
+	message.U8(GAME_ID);
+	message.U16(late);
+	CHECK(rig.Host->Rep.BroadcastOrdered(message.Data()) == 2);
+	CHECK(rig.Host->Rep.SendOrdered(2, message.Data()));
+	CHECK(rig.Host->Router.Stats(GAME_ID).Sent == 2);
+	CHECK(rig.RunUntil([&] { return Ready(joiner) && seen.size() == 3; }));
+	for (const auto& [id, owner] : seen)
+	{
+		CHECK(id == late && owner == HOST_SLOT);
+	}
+
+	CHECK(!rig.Host->Rep.SendOrdered(2, Bytes{ 0xE3, 1 }));
+	CHECK(!rig.Host->Rep.SendOrdered(2, Bytes{ 0xF5, 1 }));
+	CHECK(!rig.Host->Rep.SendOrdered(2, Bytes{}));
+	CHECK(!rig.Host->Rep.SendOrdered(3, message.Data()));
+	CHECK(!joiner.Rep.SendOrdered(0, message.Data()));
+	CHECK(rig.Host->Rep.BroadcastOrdered(message.Data(), 1) == 1);
+	CHECK(log.Errors() == 4);
 }
